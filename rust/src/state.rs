@@ -49,10 +49,10 @@ pub struct JobRecord {
 /// shares). Other I/O errors are reported normally.
 fn is_shared_memory_failure(error: &rusqlite::Error) -> bool {
     const SQLITE_IOERR: i32 = 10;
-    const SQLITE_IOERR_SHMSIZE: i32 = 36 << 8 | SQLITE_IOERR;
+    const SQLITE_IOERR_SHMSIZE: i32 = 19 << 8 | SQLITE_IOERR;
     const SQLITE_IOERR_SHMLOCK: i32 = 20 << 8 | SQLITE_IOERR;
     const SQLITE_IOERR_SHMMAP: i32 = 21 << 8 | SQLITE_IOERR;
-    const SQLITE_IOERR_SHMOPEN: i32 = 34 << 8 | SQLITE_IOERR;
+    const SQLITE_IOERR_SHMOPEN: i32 = 18 << 8 | SQLITE_IOERR;
     match error {
         rusqlite::Error::SqliteFailure(failure, _) => matches!(
             failure.extended_code,

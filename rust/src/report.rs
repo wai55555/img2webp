@@ -61,7 +61,7 @@ impl JobError {
     pub fn from_image(error: &image::ImageError, path: &Path) -> Self {
         match error {
             image::ImageError::Unsupported(inner) => JobError::Os(format!(
-                "cannot identify image file '{}': {inner}",
+                "画像をデコードできません（未対応の形式または機能です）: '{}': {inner}",
                 path.display()
             )),
             image::ImageError::Decoding(inner) => {

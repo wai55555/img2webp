@@ -70,10 +70,11 @@ pub fn is_temp_name(name: &str) -> bool {
     if rest.len() < TEMP_RANDOM_LEN {
         return false;
     }
-    let (random, _suffix) = rest.split_at(TEMP_RANDOM_LEN);
-    random
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    // Work on bytes: splitting a string at byte 8 could land inside a
+    // multi-byte character.
+    rest.as_bytes()[..TEMP_RANDOM_LEN]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
 /// Copies file contents only (no permission bits, no alternate data streams),
@@ -399,6 +400,10 @@ mod tests {
         assert!(!is_temp_name(".img2webp-dev.sqlite3"));
         assert!(!is_temp_name(".img2webp-dev-output"));
         assert!(!is_temp_name("other.webp"));
+        // A multi-byte character straddling the 8-byte random part must not
+        // panic on a string boundary.
+        assert!(!is_temp_name(".img2webp-あああ"));
+        assert!(!is_temp_name(".img2webp-é"));
     }
 
     #[test]

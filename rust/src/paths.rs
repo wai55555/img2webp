@@ -78,6 +78,16 @@ pub fn casefold(input: &str) -> String {
     for ch in input.chars() {
         match ch {
             '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"),
+            // CaseFolding.txt "common" entries: the character is already
+            // lowercase, so `to_lowercase` leaves it alone.
+            '\u{00B5}' => out.push('\u{03BC}'),
+            '\u{03D0}' => out.push('\u{03B2}'),
+            '\u{03D1}' => out.push('\u{03B8}'),
+            '\u{03D5}' => out.push('\u{03C6}'),
+            '\u{03D6}' => out.push('\u{03C0}'),
+            '\u{03F0}' => out.push('\u{03BA}'),
+            '\u{03F1}' => out.push('\u{03C1}'),
+            '\u{03F5}' => out.push('\u{03B5}'),
             '\u{03C2}' => out.push('\u{03C3}'),
             '\u{0345}' => out.push('\u{03B9}'),
             '\u{0149}' => out.push_str("\u{02BC}n"),
@@ -159,7 +169,12 @@ pub fn is_same_or_child(parent: &Path, child: &Path) -> bool {
         .filter(|part| !part.is_empty())
         .map(|part| part.to_string())
         .collect();
-    if parent_components.is_empty() || parent_components.len() > child_components.len() {
+    if parent_components.is_empty() {
+        // A drive/file-system root has no components; everything below it is a
+        // child (the equality case is handled above).
+        return child_components.len() >= 1;
+    }
+    if parent_components.len() > child_components.len() {
         return false;
     }
     // Preserve the leading empty component that a UNC path starts with.
@@ -283,6 +298,22 @@ mod tests {
         assert_eq!(casefold("Straße"), "strasse");
         assert_eq!(casefold("ΣΊΣΥΦΟΣ"), "σίσυφοσ");
         assert_eq!(casefold("ﬁle"), "file");
+        // CaseFolding.txt common entries: already lowercase, but folded.
+        assert_eq!(casefold("\u{00B5}"), "\u{03BC}");
+        assert_eq!(casefold("\u{03D0}\u{03D1}\u{03D5}\u{03D6}"), "βθφπ");
+        assert_eq!(casefold("\u{03F0}\u{03F1}\u{03F5}"), "κρε");
+    }
+
+    #[test]
+    fn a_root_parent_contains_everything() {
+        let root = if cfg!(windows) {
+            Path::new("C:\\")
+        } else {
+            Path::new("/")
+        };
+        assert!(is_same_or_child(root, Path::new("a/b")) || cfg!(windows));
+        assert!(is_same_or_child(root, &root.join("a").join("b")));
+        assert!(is_same_or_child(root, root));
     }
 
     #[test]

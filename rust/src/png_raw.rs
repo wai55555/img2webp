@@ -32,11 +32,12 @@ pub struct Raw16 {
 impl Raw16 {
     #[inline]
     pub fn sample(&self, x: usize, y: usize, channel: usize) -> u8 {
-        if y >= self.rows {
+        if y >= self.rows || x >= self.width || channel >= self.channels {
             return 0;
         }
         let stride = self.width * self.channels * 2 + 1;
-        self.data[y * stride + 1 + x * self.channels * 2 + channel * 2 + 1]
+        let index = y * stride + 1 + x * self.channels * 2 + channel * 2 + 1;
+        self.data.get(index).copied().unwrap_or(0)
     }
 }
 
@@ -268,6 +269,30 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_returns_zero_outside_the_decoded_area() {
+        // stride = width * channels * 2 + 1 = 17; the filter byte is at 0, the
+        // low byte of channel 0 of the first pixel at index 2, channel 3 at 8.
+        let mut data = vec![0u8; 17 * 2];
+        data[2] = 10;
+        data[8] = 40;
+        data[16] = 80;
+        let raw = Raw16 {
+            data,
+            width: 2,
+            height: 2,
+            channels: 4,
+            rows: 1,
+        };
+        assert_eq!(raw.sample(0, 0, 0), 10);
+        assert_eq!(raw.sample(0, 0, 3), 40);
+        assert_eq!(raw.sample(1, 0, 3), 80);
+        // Beyond the decoded rows, the width or the channel count.
+        assert_eq!(raw.sample(0, 1, 0), 0);
+        assert_eq!(raw.sample(2, 0, 0), 0);
+        assert_eq!(raw.sample(0, 0, 4), 0);
+    }
 
     #[test]
     fn idat_reader_streams_without_buffering_the_whole_chunk() {

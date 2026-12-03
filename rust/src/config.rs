@@ -160,7 +160,7 @@ fn parse(text: &str) -> Result<Ini, ConfigError> {
             let Some(close) = value.rfind(']') else {
                 return Err(parse_error(lineno, "セクション見出しが閉じていません"));
             };
-            if close == 0 {
+            if value[1..close].trim().is_empty() {
                 return Err(parse_error(lineno, "セクション見出しが空です"));
             }
             let name = value[1..close].to_string();
@@ -404,17 +404,20 @@ pub fn load(path: &Path, project_dir: &Path) -> Result<Config, ConfigError> {
         None => None,
     };
 
+    // The upper bounds also keep the later `as i64` conversions from wrapping.
+    const MAX_DURATION_MS: i128 = 86_400_000; // 24 hours
     let duration = get_int("animation", "missing_duration_ms")?;
-    if duration <= 0 {
+    if !(1..=MAX_DURATION_MS).contains(&duration) {
         return Err(ConfigError(
-            "[animation] missing_duration_ms は正の整数にしてください".to_string(),
+            "[animation] missing_duration_ms は 1～86400000 にしてください".to_string(),
         ));
     }
 
+    const MAX_COMMIT_EVERY: i128 = 1_000_000;
     let commit_every = get_int("output", "db_commit_every")?;
-    if commit_every <= 0 {
+    if !(1..=MAX_COMMIT_EVERY).contains(&commit_every) {
         return Err(ConfigError(
-            "[output] db_commit_every は正の整数にしてください".to_string(),
+            "[output] db_commit_every は 1～1000000 にしてください".to_string(),
         ));
     }
 
@@ -423,9 +426,10 @@ pub fn load(path: &Path, project_dir: &Path) -> Result<Config, ConfigError> {
             let value = parse_int(raw).ok_or_else(|| {
                 ConfigError("[output] parallel_jobs は整数にしてください".to_string())
             })?;
-            if value <= 0 {
+            const MAX_PARALLEL_JOBS: i128 = 65_536;
+            if !(1..=MAX_PARALLEL_JOBS).contains(&value) {
                 return Err(ConfigError(
-                    "[output] parallel_jobs は正の整数にしてください".to_string(),
+                    "[output] parallel_jobs は 1～65536 にしてください".to_string(),
                 ));
             }
             Some(value as i64)
@@ -593,9 +597,13 @@ mod tests {
             (
                 "missing_duration_ms = 80",
                 "missing_duration_ms = 0",
-                "正の整数",
+                "missing_duration_ms は 1～86400000",
             ),
-            ("db_commit_every = 32", "db_commit_every = 0", "正の整数"),
+            (
+                "db_commit_every = 32",
+                "db_commit_every = 0",
+                "db_commit_every は 1～1000000",
+            ),
             ("jpeg = true", "jpeg = maybe", "true または false"),
             (
                 "quality = 90",
@@ -610,7 +618,7 @@ mod tests {
             (
                 "db_commit_every = 32",
                 "db_commit_every = 32\nparallel_jobs = -1",
-                "正の整数",
+                "parallel_jobs は 1～65536",
             ),
             (
                 "metadata = true",
@@ -703,6 +711,41 @@ mod tests {
         assert_eq!(config.method_still(), DEFAULT_METHOD_STILL);
         assert_eq!(config.method_animation(), DEFAULT_METHOD_ANIMATION);
         assert_eq!(config.parallel_jobs, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_out_of_range_integers() {
+        let dir = std::env::temp_dir().join(format!("img2webp-config10-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (body, expected) in [
+            (
+                BASE.replace("missing_duration_ms = 80", "missing_duration_ms = 86400001"),
+                "[animation] missing_duration_ms は 1～86400000 にしてください",
+            ),
+            (
+                BASE.replace("db_commit_every = 32", "db_commit_every = 1000001"),
+                "[output] db_commit_every は 1～1000000 にしてください",
+            ),
+            (
+                BASE.replace(
+                    "db_commit_every = 32",
+                    "db_commit_every = 32\nparallel_jobs = 65537",
+                ),
+                "[output] parallel_jobs は 1～65536 にしてください",
+            ),
+            (
+                BASE.replace(
+                    "db_commit_every = 32",
+                    "db_commit_every = 32\nparallel_jobs = 99999999999999999999999999999999999999999",
+                ),
+                "[output] parallel_jobs は整数にしてください",
+            ),
+        ] {
+            let path = write_config(&dir, &body);
+            let error = load(&path, &dir).unwrap_err();
+            assert_eq!(error.0, expected);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

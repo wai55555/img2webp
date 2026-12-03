@@ -277,9 +277,10 @@ impl Exif {
                 tag: TAG_THUMB_LENGTH,
                 typ: TYPE_LONG,
                 count: 1,
-                value: (thumbnail.as_ref().map(|t| t.len()).unwrap_or(0) as u32)
-                    .to_le_bytes()
-                    .to_vec(),
+                value: write_u32_bytes(
+                    thumbnail.as_ref().map(|t| t.len()).unwrap_or(0) as u32,
+                    little,
+                ),
             });
         }
         for ifd in [&mut ifd0, &mut ifd1, &mut exif_ifd] {
@@ -495,6 +496,14 @@ fn write_u16(out: &mut Vec<u8>, value: u16, little: bool) {
     }
 }
 
+fn write_u32_bytes(value: u32, little: bool) -> Vec<u8> {
+    if little {
+        value.to_le_bytes().to_vec()
+    } else {
+        value.to_be_bytes().to_vec()
+    }
+}
+
 fn write_u32(out: &mut Vec<u8>, value: u32, little: bool) {
     if little {
         out.extend_from_slice(&value.to_le_bytes());
@@ -581,6 +590,34 @@ mod tests {
         assert_eq!(&bytes[..4], b"MM\x00\x2a");
         let parsed = Exif::parse(&bytes).unwrap();
         assert_eq!(parsed.orientation(), Some(3));
+    }
+
+    #[test]
+    fn big_endian_thumbnail_length_is_written_big_endian() {
+        let mut exif = Exif {
+            little_endian: false,
+            ..Default::default()
+        };
+        exif.ifd0.set(Entry {
+            tag: 0x010e,
+            typ: TYPE_ASCII,
+            count: 4,
+            value: b"abc\0".to_vec(),
+        });
+        exif.thumbnail = Some(vec![0xab; 5]);
+        let bytes = exif.serialize();
+        let parsed = Exif::parse(&bytes).unwrap();
+        assert_eq!(parsed.thumbnail, Some(vec![0xab; 5]));
+        // The length tag is inline (4 bytes) and must be big-endian.
+        assert!(
+            parsed
+                .ifd1
+                .get(TAG_THUMB_LENGTH)
+                .map(|entry| entry.value == vec![0, 0, 0, 5])
+                .unwrap_or(false),
+            "thumbnail length is not big-endian: {:?}",
+            parsed.ifd1.get(TAG_THUMB_LENGTH).map(|entry| &entry.value)
+        );
     }
 
     #[test]

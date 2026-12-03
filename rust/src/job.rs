@@ -19,6 +19,9 @@ pub enum JobRun {
     Done {
         warnings: Vec<String>,
         output: RecordStat,
+        /// Source stat taken when this job started; this is what the state
+        /// database records, not the one taken before the header scan.
+        source: RecordStat,
     },
 }
 
@@ -51,9 +54,10 @@ pub fn run_job(
         &suffix,
     )
     .map_err(|err| JobError::from_io(&err, destination))?;
-    // The handle stays open: writing through it instead of reopening the path
-    // keeps another process from swapping the temporary file for a link
-    // between creation and writing.
+    // The handle stays open for the content write: writing through it instead
+    // of reopening the path keeps another process from swapping the temporary
+    // file for a link between creation and writing. The timestamp update, the
+    // read-back and the commit still go through the path.
     let mut temporary_file = file;
 
     let result = (|| -> Result<Vec<String>, JobError> {
@@ -77,7 +81,23 @@ pub fn run_job(
                 )?
             }
         };
+        Ok(warnings)
+    })();
+    // The handle is closed before the timestamps are set (design spec §3.8).
+    drop(temporary_file);
+
+    let warnings = match result {
+        Ok(warnings) => warnings,
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+
+    let after_write = (|| -> Result<(), JobError> {
         if config.preserve_timestamps {
+            // The atime/mtime come from the pre-scan stat so the output shows
+            // the input's original timestamps, not the reading time.
             fs_util::apply_record_times(&temporary, record_stat)
                 .map_err(|err| JobError::from_io(&err, &temporary))?;
         }
@@ -91,18 +111,12 @@ pub fn run_job(
                 "処理中に入力ファイルが変更されました".to_string(),
             ));
         }
-        Ok(warnings)
+        Ok(())
     })();
-    // Close the handle before the timestamps and the atomic commit.
-    drop(temporary_file);
-
-    let warnings = match result {
-        Ok(warnings) => warnings,
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
-        }
-    };
+    if let Err(error) = after_write {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
 
     if let Some(hook) = before_commit {
         // Test hook: allows injecting a competing writer before the commit.
@@ -134,6 +148,7 @@ pub fn run_job(
     Ok(JobRun::Done {
         warnings,
         output: output_stat,
+        source: start_stat,
     })
 }
 

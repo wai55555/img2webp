@@ -52,6 +52,9 @@ impl Job {
 pub struct Plan {
     pub jobs: Vec<Job>,
     pub skipped: usize,
+    /// Inputs that could not be read. Planning continues, but the run must not
+    /// look successful without saying that files were left out.
+    pub warnings: Vec<String>,
 }
 
 /// Names that must never be used as a destination (both builds reserve both
@@ -116,20 +119,42 @@ fn numbered(path: &Path, number: u32) -> PathBuf {
 }
 
 /// Collects every regular file below `root` without following links.
-fn collect_sources(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+fn collect_sources(root: &Path, out: &mut Vec<PathBuf>, warnings: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warnings.push(format!(
+                "入力フォルダを読めません: {}: {error}",
+                root.display()
+            ));
+            return;
+        }
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warnings.push(format!(
+                    "入力フォルダの項目を読めません: {}: {error}",
+                    root.display()
+                ));
+                continue;
+            }
         };
+        let path = entry.path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                warnings.push(format!("入力を読めません: {}: {error}", path.display()));
+                continue;
+            }
+        };
+        // Symbolic links (files and directories) are not followed.
         if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {
-            collect_sources(&path, out);
+            collect_sources(&path, out, warnings);
         } else if metadata.is_file() {
             out.push(path);
         }
@@ -138,7 +163,8 @@ fn collect_sources(root: &Path, out: &mut Vec<PathBuf>) {
 
 pub fn plan(config: &Config) -> Plan {
     let mut sources: Vec<PathBuf> = Vec::new();
-    collect_sources(&config.input_dir, &mut sources);
+    let mut warnings: Vec<String> = Vec::new();
+    collect_sources(&config.input_dir, &mut sources, &mut warnings);
     let mut keyed: Vec<(String, String, PathBuf, PathBuf)> = sources
         .into_iter()
         .filter_map(|path| {
@@ -219,7 +245,10 @@ pub fn plan(config: &Config) -> Plan {
         });
     }
     jobs.sort_by_key(|job| collision_key(&job.relative_source));
-    Plan { jobs, skipped }
+    Plan {
+        jobs,
+        skipped,
+        warnings, }
 }
 
 #[cfg(test)]
@@ -367,6 +396,68 @@ mod tests {
             .collect();
         // A file called `.png` has no suffix and is therefore "other".
         assert_eq!(names, vec![".png".to_string()]);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn symbolic_links_are_not_followed() {
+        let (config, root) = setup("symlink-skip");
+        let inputs = &config.input_dir;
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join("sample.png"),
+            outside.join("linked.png"),
+        )
+        .unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join("sample.png"),
+            outside.join("nested").join("inner.png"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("linked.png"), inputs.join("file.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.join("nested"), inputs.join("folder"))
+                .unwrap();
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(
+                outside.join("linked.png"),
+                inputs.join("file.png"),
+            )
+            .is_err()
+                || std::os::windows::fs::symlink_dir(
+                    outside.join("nested"),
+                    inputs.join("folder"),
+                )
+                .is_err()
+            {
+                eprintln!(
+                    "SKIP symbolic_links_are_not_followed: cannot create symbolic links"
+                );
+                fs::remove_dir_all(root).ok();
+                return;
+            }
+        }
+        let plan = plan(&config);
+        assert!(
+            plan.jobs.is_empty(),
+            "symbolic links must not become jobs: {:?}",
+            plan.jobs
+                .iter()
+                .map(|job| job.relative_source.clone())
+                .collect::<Vec<_>>()
+        );
         fs::remove_dir_all(root).ok();
     }
 }

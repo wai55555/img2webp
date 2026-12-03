@@ -33,7 +33,9 @@ pub fn total_budget() -> u64 {
 }
 
 /// Estimates the memory a conversion job needs from header information only.
-pub fn estimate(probe: &crate::probe::Probe, _frame_bytes: u64) -> u64 {
+/// `file_bytes` is the source size, which covers the metadata buffers read by
+/// the conversion.
+pub fn estimate(probe: &crate::probe::Probe, file_bytes: u64) -> u64 {
     let pixels = probe.width as u64 * probe.height as u64;
     let animated = probe.frames > 1 && (probe.format == crate::probe::Format::Gif || probe.is_apng);
     let frames = if animated {
@@ -42,17 +44,18 @@ pub fn estimate(probe: &crate::probe::Probe, _frame_bytes: u64) -> u64 {
         1
     };
     let retained = pixels * 4 * frames;
-    // Orient/colour temporary copies.
-    let temporary = pixels * 4 * 2;
+    // One orient/colour temporary copy at a time (each step consumes its input).
+    let temporary = pixels * 4;
     // AnimEncoder accumulates its own output next to the retained frames.
     let encoder = if frames > 1 {
         pixels * 2 * frames
     } else {
         pixels * 4
     };
+    // One raw 16-bit buffer: `png_raw` inflates and unfilters in place.
     let sixteen_bit = if probe.bit_depth == 16 && probe.format == crate::probe::Format::Png {
         let channels = probe.channels().max(1) as u64;
-        pixels * channels * 2 * 2
+        pixels * channels * 2
     } else {
         0
     };
@@ -60,6 +63,7 @@ pub fn estimate(probe: &crate::probe::Probe, _frame_bytes: u64) -> u64 {
         .saturating_add(temporary)
         .saturating_add(encoder)
         .saturating_add(sixteen_bit)
+        .saturating_add(file_bytes)
         .saturating_add(METADATA_ALLOWANCE);
     ((raw as f64) * SAFETY_FACTOR) as u64
 }
@@ -134,6 +138,28 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sixteen_bit_rgba_at_the_pixel_limit_fits_the_max_budget() {
+        // The largest image the converter accepts must not be rejected only
+        // because the estimate exceeds the largest possible total budget.
+        let probe = crate::probe::Probe {
+            format: crate::probe::Format::Png,
+            width: 16_383,
+            height: 10_921, // 16,383 * 10,921 = 178,937,343 <= MAX_PIXELS
+            bit_depth: 16,
+            color_type: 6,
+            components: 4,
+            ..Default::default()
+        };
+        let pixels = probe.width as u64 * probe.height as u64;
+        assert!(pixels <= MAX_PIXELS);
+        let estimate = estimate(&probe, 0);
+        assert!(
+            estimate <= BUDGET_MAX,
+            "estimate {estimate} exceeds the maximum budget {BUDGET_MAX}"
+        );
+    }
 
     #[test]
     fn grants_are_fifo_releasable_and_bounded() {

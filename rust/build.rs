@@ -142,7 +142,7 @@ fn active_own_features(manifest: &Path) -> String {
         let lowered = rest.to_ascii_lowercase();
         let matched = declared
             .iter()
-            .find(|f| f.replace('-', "_").to_ascii_uppercase() == lowered)
+            .find(|f| f.replace('-', "_").to_ascii_lowercase() == lowered)
             .cloned()
             .unwrap_or(lowered);
         active.push(matched);
@@ -194,12 +194,16 @@ fn probe(manifest: &Path) -> Result<Vec<(String, String)>, String> {
     let json = String::from_utf8_lossy(&output.stdout);
     let mut found = Vec::new();
     for name in TRACKED_CRATES {
+        // A crate can appear more than once; collect every occurrence, not
+        // just the first.
         let needle = format!("\"name\":\"{name}\",\"version\":\"");
-        if let Some(start) = json.find(&needle) {
-            let rest = &json[start + needle.len()..];
-            if let Some(end) = rest.find('"') {
-                found.push(((*name).to_string(), rest[..end].to_string()));
-            }
+        let mut search_from = 0;
+        while let Some(offset) = json[search_from..].find(&needle) {
+            let start = search_from + offset + needle.len();
+            let rest = &json[start..];
+            let Some(end) = rest.find('"') else { break };
+            found.push(((*name).to_string(), rest[..end].to_string()));
+            search_from = start + end;
         }
     }
     Ok(found)

@@ -114,6 +114,13 @@ fn png_to_dynamic<R: std::io::BufRead + std::io::Seek>(
 /// match, so this is only used to keep parity with the Python version.
 fn repair_png_crcs(path: &Path) -> Option<(Vec<u8>, Vec<String>)> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    /// The repair reads the whole file and keeps a repaired copy, so it is only
+    /// attempted for files this size or smaller.
+    const MAX_REPAIR_BYTES: u64 = 512 * 1024 * 1024;
+    let size = std::fs::metadata(path).ok()?.len();
+    if size > MAX_REPAIR_BYTES {
+        return None;
+    }
     let data = std::fs::read(path).ok()?;
     if data.len() < 8 || data[..8] != SIGNATURE {
         return None;
@@ -347,6 +354,12 @@ pub fn convert(
     }
 
     let mut warnings: Vec<String> = Vec::new();
+    if !probe.dropped_metadata.is_empty() {
+        warnings.push(format!(
+            "大きすぎるメタデータチャンクを読み飛ばしました（{}）",
+            probe.dropped_metadata.join(", ")
+        ));
+    }
     let start_index = if probe.format == Format::Png && probe.is_apng && probe.apng_default_image {
         1
     } else {
@@ -366,7 +379,7 @@ pub fn convert(
     // GIF has a single decoding pass: the frame list serves both the Stealth
     // anchor and the conversion. Everything else is opened as a still image
     // first (the APNG default image is the frame the Stealth scan anchors on).
-    let decoded = if probe.format == Format::Gif {
+    let mut decoded = if probe.format == Format::Gif {
         None
     } else {
         Some(decode_still(source, probe, interrupt, &mut warnings)?)
@@ -382,10 +395,13 @@ pub fn convert(
         ));
     }
     let hidden = if !config.stealth {
-        warnings.push(
-            "Stealth PNG Info の読み取りが設定で無効になっているため、隠しテキストは引き継ぎません"
-                .to_string(),
-        );
+        // Stealth PNG Info only exists for PNG, so the warning is PNG-only.
+        if probe.format == Format::Png {
+            warnings.push(
+                "Stealth PNG Info の読み取りが設定で無効になっているため、隠しテキストは引き継ぎません"
+                    .to_string(),
+            );
+        }
         String::new()
     } else if !config.preserve_metadata {
         // The hidden text would be discarded with the rest of the metadata, so
@@ -402,6 +418,11 @@ pub fn convert(
         stealth::stealth_text(probe, source, first_frame, interrupt)
     };
     let prepared = metadata::prepare(probe, config, &hidden).map_err(JobError::Conversion)?;
+    if is_apng_animation {
+        // The default image is not written for an animation; release it before
+        // the frames are decoded and encoded.
+        decoded = None;
+    }
     if is_apng_animation {
         animation_frames = animation::decode_frames(source, probe, interrupt, budget)?;
         if animation_frames.is_empty() {

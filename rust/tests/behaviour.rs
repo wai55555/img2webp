@@ -117,6 +117,27 @@ impl Drop for Project {
     }
 }
 
+/// A PNG that only carries a header (used for limit and budget checks).
+fn header_only_png(width: u32, height: u32, depth: u8, color: u8) -> Vec<u8> {
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(depth);
+    ihdr.push(color);
+    ihdr.extend_from_slice(&[0, 0, 0]);
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    for (kind, data) in [
+        (b"IHDR".as_slice(), ihdr.as_slice()),
+        (b"IEND".as_slice(), &[][..]),
+    ] {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0u8; 4]);
+    }
+    out
+}
+
 fn no_colour_png(name: &str) -> Vec<u8> {
     let image = image::RgbImage::from_pixel(16, 16, image::Rgb([90, 120, 40]));
     let mut cursor = std::io::Cursor::new(Vec::new());
@@ -295,6 +316,50 @@ fn stagnation_cut_off_terminates_despite_a_stuck_worker() {
     }));
     let code = run_with_deadline(options, Duration::from_secs(30));
     assert_eq!(code, 2, "the stagnation cut-off must end the run");
+}
+
+/// The cut-off must also work when the budget queue is empty: a stuck worker
+/// would otherwise keep the process alive forever.
+#[test]
+fn stagnation_cut_off_terminates_with_an_empty_queue() {
+    let project = Project::new("stuck-no-queue");
+    project.write_input("image.png", &no_colour_png("image"));
+    let mut options = project.options();
+    options.parallel_override = Some(1);
+    options.stagnation_timeout = Some(Duration::from_millis(500));
+    options.faults = Some(Arc::new(dispatch::Faults {
+        hang_stage2_for: Some(0),
+        ..dispatch::Faults::default()
+    }));
+    let code = run_with_deadline(options, Duration::from_secs(30));
+    assert_eq!(code, 2);
+}
+
+/// The largest accepted 16-bit RGBA image must reach the decoder instead of
+/// being rejected by the memory budget.
+#[test]
+fn large_sixteen_bit_image_is_not_rejected_for_budget() {
+    let project = Project::new("budget-16bit");
+    // 16,383 * 10,921 = 178,937,343 pixels, just under MAX_PIXELS.
+    project.write_input("large16.png", &header_only_png(16_383, 10_921, 16, 6));
+    let events: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&events);
+    let mut options = project.options();
+    options.budget_override = Some(8 * 1024 * 1024 * 1024);
+    options.parallel_override = Some(1);
+    options.hook = Some(Arc::new(move |event: &str| {
+        if event.starts_with("budget-") {
+            recorded.lock().unwrap().push(event.to_string());
+        }
+    }));
+    let code = run_with_deadline(options, Duration::from_secs(30));
+    assert_eq!(code, 1, "the job fails at decode, not at the budget check");
+    let events = events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|event| event == "budget-grant:0"),
+        "the estimate must be granted: {events:?}"
+    );
 }
 
 /// The cut-off is for a head that makes no progress, so a healthy long run
@@ -665,8 +730,13 @@ fn temporary_file_permissions_are_not_private_on_posix() {
         fs::create_dir_all(&dir).unwrap();
         let (file, path) = img2webp::fs_util::create_temp(&dir, ".webp").unwrap();
         drop(file);
+        // A regular `File::create` in the same folder follows the same umask, so
+        // the comparison does not depend on the umask value itself.
+        let reference = dir.join("reference.bin");
+        drop(fs::File::create(&reference).unwrap());
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode & 0o044, 0o044, "mode {mode:o} must follow the umask");
+        let expected = fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, expected, "mode {mode:o} must follow the umask {expected:o}");
         fs::remove_dir_all(&dir).ok();
     }
 }

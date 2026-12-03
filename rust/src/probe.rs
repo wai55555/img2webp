@@ -59,6 +59,9 @@ pub struct Probe {
     pub global_palette: Vec<[u8; 3]>,
     pub background_index: u8,
     pub mpo: bool,
+    /// Metadata chunks skipped because the declared length exceeded the read
+    /// limit. Reported as a warning instead of being dropped silently.
+    pub dropped_metadata: Vec<String>,
     /// True when the header walk finished without hitting a read error.
     pub complete: bool,
 }
@@ -238,6 +241,9 @@ fn probe_png<R: Read + Seek>(reader: &mut R) -> std::io::Result<Probe> {
             b"tEXt" | b"zTXt" | b"iTXt" | b"eXIf" | b"iCCP" => {
                 if length > MAX_CHUNK_PAYLOAD {
                     // Do not allocate a size the file merely declares.
+                    probe
+                        .dropped_metadata
+                        .push(String::from_utf8_lossy(&kind).to_string());
                     reader.seek(SeekFrom::Current(length as i64 + 4))?;
                     continue;
                 }
@@ -362,7 +368,8 @@ fn probe_jpeg<R: Read + Seek>(reader: &mut R) -> std::io::Result<Probe> {
         bit_depth: 8,
         ..Default::default()
     };
-    let mut icc_parts: Vec<u8> = Vec::new();
+    // (sequence number, fragment) pairs; concatenated in sequence order below.
+    let mut icc_parts: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut buf = [0u8; 2];
     while reader.read_exact(&mut buf).is_ok() {
         if buf[0] != 0xff {
@@ -419,13 +426,11 @@ fn probe_jpeg<R: Read + Seek>(reader: &mut R) -> std::io::Result<Probe> {
             }
             0xe2 => {
                 if payload.starts_with(b"ICC_PROFILE\0") && payload.len() >= 14 {
-                    icc_parts.extend_from_slice(&payload[14..]);
+                    // Byte 12 is the sequence number and byte 13 the count.
+                    icc_parts.push((payload[12], payload[14..].to_vec()));
                 } else if payload.starts_with(b"MPF\0") {
                     probe.mpo = true;
                 }
-            }
-            0xee => {
-                probe.mpo = false;
             }
             0xfe => {
                 probe.comment = Some(payload);
@@ -434,13 +439,18 @@ fn probe_jpeg<R: Read + Seek>(reader: &mut R) -> std::io::Result<Probe> {
         }
     }
     if !icc_parts.is_empty() {
-        probe.icc = Some(icc_parts);
+        icc_parts.sort_by_key(|(sequence, _)| *sequence);
+        let mut profile = Vec::new();
+        for (_, fragment) in icc_parts {
+            profile.extend_from_slice(&fragment);
+        }
+        probe.icc = Some(profile);
     }
     probe.complete = probe.width > 0 && probe.height > 0;
     Ok(probe)
 }
 
-fn read_sub_blocks<R: Read>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+fn read_sub_blocks<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut size = [0u8; 1];
@@ -452,6 +462,15 @@ fn read_sub_blocks<R: Read>(reader: &mut R) -> std::io::Result<Vec<u8>> {
         reader.read_exact(&mut chunk)?;
         out.extend_from_slice(&chunk);
         if out.len() > 32 * 1024 * 1024 {
+            // Consume the block terminator so the caller's stream position stays
+            // at a block boundary.
+            while size[0] != 0 {
+                reader.read_exact(&mut size)?;
+                if size[0] == 0 {
+                    break;
+                }
+                reader.seek_relative(size[0] as i64)?;
+            }
             break;
         }
     }
@@ -668,6 +687,60 @@ mod tests {
         out.extend_from_slice(&ihdr);
         out.extend_from_slice(&[0u8; 4]); // CRC is not checked by the probe
         out
+    }
+
+    fn write_jpeg(name: &str, segments: &[Vec<u8>]) -> std::path::PathBuf {
+        let path = temp_path(name);
+        let mut data = vec![0xff, 0xd8];
+        for payload in segments {
+            data.extend_from_slice(&[0xff, 0xe2]);
+            data.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            data.extend_from_slice(payload);
+        }
+        data.extend_from_slice(&[0xff, 0xd9]);
+        std::fs::write(&path, &data).unwrap();
+        path
+    }
+
+    #[test]
+    fn mpo_is_detected_even_with_an_adobe_marker() {
+        // MPF in APP2 followed by APP14 (0xEE): the Adobe marker must not reset
+        // the MPO flag.
+        let mut mpf = b"MPF\0".to_vec();
+        mpf.extend_from_slice(&[0, 0, 0, 1]);
+        let mut adobe = vec![0u8; 12];
+        adobe[..5].copy_from_slice(b"Adobe");
+        let path = temp_path("mpo-app14");
+        let mut data = vec![0xff, 0xd8];
+        for (marker, payload) in [(0xe2u8, mpf.as_slice()), (0xee, adobe.as_slice())] {
+            data.extend_from_slice(&[0xff, marker]);
+            data.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            data.extend_from_slice(payload);
+        }
+        data.extend_from_slice(&[0xff, 0xd9]);
+        std::fs::write(&path, &data).unwrap();
+        let probe = probe(&path).unwrap();
+        assert!(probe.mpo, "MPF must still mark the file as MPO");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn icc_fragments_are_joined_in_sequence_order() {
+        let fragment = |sequence: u8, bytes: &[u8]| {
+            let mut payload = b"ICC_PROFILE\0".to_vec();
+            payload.push(sequence);
+            payload.push(2);
+            payload.extend_from_slice(bytes);
+            payload
+        };
+        // The second fragment comes first in the file.
+        let path = write_jpeg(
+            "icc-order",
+            &[fragment(2, b"BB"), fragment(1, b"AA")],
+        );
+        let probe = probe(&path).unwrap();
+        assert_eq!(probe.icc.as_deref(), Some(b"AABB".as_slice()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

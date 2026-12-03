@@ -146,20 +146,16 @@ fn transform_rgba(image: RgbaImage, orientation: u16) -> RgbaImage {
     out
 }
 
-fn profile_color_space(icc: &[u8]) -> Result<lcms2::ColorSpaceSignature, String> {
-    let profile = lcms2::Profile::new_icc(icc)
-        .map_err(|err| format!("ICC プロファイルを読めません: {err}"))?;
-    Ok(profile.color_space())
-}
-
 thread_local! {
     /// The sRGB profile used for CMS output, created once per thread (PERF-06).
     /// `lcms2::Profile` is not `Sync`, so the cache is thread local.
     static SRGB_PROFILE: lcms2::Profile = lcms2::Profile::new_srgb();
 }
 
-pub fn srgb_profile_bytes() -> Vec<u8> {
-    SRGB_PROFILE.with(|profile| profile.icc().unwrap_or_default())
+/// The sRGB profile bytes, or `None` when lcms2 cannot serialize it (an empty
+/// profile must not be written into the output).
+pub fn srgb_profile_bytes() -> Option<Vec<u8>> {
+    SRGB_PROFILE.with(|profile| profile.icc().ok().filter(|bytes| !bytes.is_empty()))
 }
 
 fn transform_to_rgb(
@@ -203,16 +199,21 @@ pub fn normalize_color(
     mode: SourceMode,
     icc: Option<&[u8]>,
 ) -> Result<(Pixels, Option<Vec<u8>>), String> {
-    let color_space = match icc {
-        Some(profile) => Some(profile_color_space(profile)?),
+    // Parse the profile once: the colour-space check and the transform use the
+    // same parsed profile.
+    let parsed_profile = match icc {
+        Some(bytes) => Some(
+            lcms2::Profile::new_icc(bytes)
+                .map_err(|err| format!("ICC プロファイルを読めません: {err}"))?,
+        ),
         None => None,
     };
+    let color_space = parsed_profile.as_ref().map(|profile| profile.color_space());
     if matches!(mode, SourceMode::L | SourceMode::La) && icc.is_some() {
         if color_space != Some(lcms2::ColorSpaceSignature::GrayData) {
             return Err("画像の色空間と ICC プロファイルが一致しません".to_string());
         }
-        let profile = lcms2::Profile::new_icc(icc.unwrap())
-            .map_err(|err| format!("ICC プロファイルを読めません: {err}"))?;
+        let profile = parsed_profile.as_ref().expect("profile checked above");
         let width = pixels.width();
         let height = pixels.height();
         let (gray, alpha): (Vec<u8>, Option<Vec<u8>>) = match mode {
@@ -231,7 +232,7 @@ pub fn normalize_color(
                 None,
             ),
         };
-        let rgb = transform_to_rgb(&gray, &profile, lcms2::PixelFormat::GRAY_8)?;
+        let rgb = transform_to_rgb(&gray, profile, lcms2::PixelFormat::GRAY_8)?;
         let image = raw_to_rgb(&rgb, width, height);
         let converted = match alpha {
             Some(alpha) => {
@@ -249,7 +250,7 @@ pub fn normalize_color(
             }
             None => Pixels::Rgb(image),
         };
-        return Ok((converted, Some(srgb_profile_bytes())));
+        return Ok((converted, srgb_profile_bytes()));
     }
     match mode {
         SourceMode::Rgb | SourceMode::Rgba => {
@@ -291,15 +292,15 @@ pub fn normalize_cmyk(
 ) -> Result<(Pixels, Option<Vec<u8>>), String> {
     match icc {
         Some(profile_bytes) => {
-            if profile_color_space(profile_bytes)? != lcms2::ColorSpaceSignature::CmykData {
-                return Err("画像の色空間と ICC プロファイルが一致しません".to_string());
-            }
             let profile = lcms2::Profile::new_icc(profile_bytes)
                 .map_err(|err| format!("ICC プロファイルを読めません: {err}"))?;
+            if profile.color_space() != lcms2::ColorSpaceSignature::CmykData {
+                return Err("画像の色空間と ICC プロファイルが一致しません".to_string());
+            }
             let rgb = transform_to_rgb(cmyk, &profile, lcms2::PixelFormat::CMYK_8)?;
             Ok((
                 Pixels::Rgb(raw_to_rgb(&rgb, width, height)),
-                Some(srgb_profile_bytes()),
+                srgb_profile_bytes(),
             ))
         }
         None => Ok((Pixels::Rgb(cmyk_to_rgb_naive(cmyk, width, height)), None)),

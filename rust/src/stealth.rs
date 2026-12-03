@@ -133,20 +133,68 @@ fn read_bits(
 }
 
 fn decompress(payload: &[u8]) -> Option<Vec<u8>> {
-    // `zlib.decompressobj(47)` accepts zlib and gzip headers.
+    // `zlib.decompressobj(47)` accepts zlib and gzip headers. The output is
+    // read through a limit, so a small payload that inflates to gigabytes is
+    // rejected without filling memory first.
     use flate2::read::{GzDecoder, ZlibDecoder};
-    let mut out = Vec::new();
-    let mut decoder = ZlibDecoder::new(payload);
-    if decoder.read_to_end(&mut out).is_ok() && out.len() <= MAX_STEALTH_BYTES {
+    fn capped(decoder: &mut dyn Read) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        decoder
+            .take(MAX_STEALTH_BYTES as u64 + 1)
+            .read_to_end(&mut out)
+            .ok()?;
+        if out.len() > MAX_STEALTH_BYTES {
+            return None;
+        }
+        Some(out)
+    }
+    if let Some(out) = capped(&mut ZlibDecoder::new(payload)) {
         return Some(out);
     }
-    out.clear();
-    let mut gz = GzDecoder::new(payload);
-    gz.read_to_end(&mut out).ok()?;
-    if out.len() > MAX_STEALTH_BYTES {
+    capped(&mut GzDecoder::new(payload))
+}
+
+/// A validated payload header (signature, compression flag and bit length).
+struct PayloadHeader {
+    compressed: bool,
+    length: usize,
+}
+
+/// Validates the 19-byte payload header shared by the 8-bit and 16-bit paths.
+fn parse_payload_header(head: &[u8], mode: &Mode, capacity: usize) -> Option<PayloadHeader> {
+    if head.len() < HEADER_BITS / 8 {
         return None;
     }
-    Some(out)
+    let mut info = mode.prefix.to_vec();
+    info.extend_from_slice(b"info");
+    let mut compressed = mode.prefix.to_vec();
+    compressed.extend_from_slice(b"comp");
+    let prefix = &head[..SIGNATURE_BITS / 8];
+    let is_compressed = if prefix == compressed.as_slice() {
+        true
+    } else if prefix == info.as_slice() {
+        false
+    } else {
+        return None;
+    };
+    let length = u32::from_be_bytes([head[15], head[16], head[17], head[18]]) as usize;
+    if length % 8 != 0 || length > MAX_STEALTH_BYTES * 8 || HEADER_BITS + length > capacity {
+        return None;
+    }
+    Some(PayloadHeader {
+        compressed: is_compressed,
+        length,
+    })
+}
+
+/// Decompresses when needed and requires valid UTF-8.
+fn payload_text(payload: Vec<u8>, compressed: bool) -> Option<String> {
+    let payload = if compressed {
+        decompress(&payload)?
+    } else {
+        payload
+    };
+    String::from_utf8(payload).ok()
 }
 
 /// Extracts the Stealth PNG Info text anchored at the already-open first frame.
@@ -226,48 +274,35 @@ fn stealth_text_16(path: &Path, probe: &Probe, interrupt: &Interrupt) -> String 
         else {
             continue;
         };
-        let mut expected = mode.prefix.to_vec();
-        expected.extend_from_slice(b"info");
-        let mut compressed_expected = mode.prefix.to_vec();
-        compressed_expected.extend_from_slice(b"comp");
-        let head = &header[..SIGNATURE_BITS / 8];
-        let compressed = if head == compressed_expected.as_slice() {
-            true
-        } else if head == expected.as_slice() {
-            false
-        } else {
+        // Validating the signature and the length here keeps a corrupt header
+        // from triggering the full decode at all.
+        let Some(parsed) = parse_payload_header(&header, mode, capacity) else {
             continue;
         };
-        // Validating the length here keeps a corrupt header from triggering the
-        // full decode at all.
-        let length = u32::from_be_bytes([header[15], header[16], header[17], header[18]]) as usize;
-        if length % 8 != 0 || length > MAX_STEALTH_BYTES * 8 || HEADER_BITS + length > capacity {
-            continue;
-        }
-        // A validated signature triggers the full decode for the payload; a
+        // A validated header triggers the full decode for the payload; a
         // failure here ends the scan without trying the next mode (unlike the
         // 8-bit path).
         let Some(raw) = png_raw::png_16bit_pixels(path, false, interrupt) else {
             return String::new();
         };
         let full_sampler = RawSampler { raw: &raw };
-        let payload = if length == 0 {
+        let payload = if parsed.length == 0 {
             Vec::new()
         } else {
-            match read_bits(&full_sampler, slots, width, height, HEADER_BITS, length, interrupt) {
+            match read_bits(
+                &full_sampler,
+                slots,
+                width,
+                height,
+                HEADER_BITS,
+                parsed.length,
+                interrupt,
+            ) {
                 Some(bytes) => bytes,
                 None => continue,
             }
         };
-        let payload = if compressed {
-            match decompress(&payload) {
-                Some(bytes) => bytes,
-                None => continue,
-            }
-        } else {
-            payload
-        };
-        if let Ok(text) = String::from_utf8(payload) {
+        if let Some(text) = payload_text(payload, parsed.compressed) {
             return text;
         }
     }
@@ -284,45 +319,32 @@ fn run_modes(
     for mode in modes {
         let slots = mode.slots.len();
         let capacity = width.saturating_mul(height).saturating_mul(slots);
-        if capacity < 152 {
+        if capacity < HEADER_BITS {
             continue;
         }
-        let Some(head) = read_bits(sampler, slots, width, height, 0, 152, interrupt) else {
+        let Some(head) = read_bits(sampler, slots, width, height, 0, HEADER_BITS, interrupt) else {
             continue;
         };
-        let mut info_prefix = mode.prefix.to_vec();
-        info_prefix.extend_from_slice(b"info");
-        let mut comp_prefix = mode.prefix.to_vec();
-        comp_prefix.extend_from_slice(b"comp");
-        let head_prefix = &head[..15];
-        let compressed = if head_prefix == comp_prefix.as_slice() {
-            true
-        } else if head_prefix == info_prefix.as_slice() {
-            false
-        } else {
+        let Some(parsed) = parse_payload_header(&head, mode, capacity) else {
             continue;
         };
-        let length = u32::from_be_bytes([head[15], head[16], head[17], head[18]]) as usize;
-        if length % 8 != 0 || length > MAX_STEALTH_BYTES * 8 || 152 + length > capacity {
-            continue;
-        }
-        let payload = if length == 0 {
+        let payload = if parsed.length == 0 {
             Vec::new()
         } else {
-            match read_bits(sampler, slots, width, height, 152, length, interrupt) {
+            match read_bits(
+                sampler,
+                slots,
+                width,
+                height,
+                HEADER_BITS,
+                parsed.length,
+                interrupt,
+            ) {
                 Some(bytes) => bytes,
                 None => continue,
             }
         };
-        let payload = if compressed {
-            match decompress(&payload) {
-                Some(bytes) => bytes,
-                None => continue,
-            }
-        } else {
-            payload
-        };
-        if let Ok(text) = String::from_utf8(payload) {
+        if let Some(text) = payload_text(payload, parsed.compressed) {
             return text;
         }
     }
@@ -418,6 +440,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decompression_is_capped_while_reading() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let block = vec![b'a'; 1024 * 1024];
+        for _ in 0..(MAX_STEALTH_BYTES / (1024 * 1024) + 2) {
+            encoder.write_all(&block).unwrap();
+        }
+        let compressed = encoder.finish().unwrap();
+        assert!(
+            compressed.len() < 1024 * 1024,
+            "the payload must stay small"
+        );
+        assert_eq!(decompress(&compressed), None);
     }
 
     #[test]

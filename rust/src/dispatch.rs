@@ -93,9 +93,32 @@ impl Default for Options {
 }
 
 pub fn default_project_dir() -> PathBuf {
-    std::env::current_exe()
+    let executable_dir = std::env::current_exe()
         .ok()
-        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
+    let current = std::env::current_dir().ok();
+    pick_project_dir(executable_dir.as_deref(), current.as_deref())
+}
+
+/// Chooses the project folder: the executable folder when it holds a
+/// `config.ini`, otherwise the working directory when it does (the launcher
+/// starts `rust/target/release/img2webp.exe` from the deployment folder), and
+/// the executable folder as the last resort so the missing-file error names the
+/// expected place.
+fn pick_project_dir(executable_dir: Option<&Path>, current_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = executable_dir {
+        if dir.join("config.ini").is_file() {
+            return dir.to_path_buf();
+        }
+    }
+    if let Some(dir) = current_dir {
+        if dir.join("config.ini").is_file() {
+            return dir.to_path_buf();
+        }
+    }
+    executable_dir
+        .map(|dir| dir.to_path_buf())
+        .or_else(|| current_dir.map(|dir| dir.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -276,37 +299,31 @@ struct Waiting {
 /// A queued job never sends a notification, so its outstanding count has to be
 /// released here; otherwise the loop can never reach `outstanding == 0` and the
 /// process spins forever at 50ms per poll.
-fn clear_waiting(
-    waiting: &mut VecDeque<Waiting>,
-    outstanding: &mut usize,
-    waiting_since: &mut Option<Instant>,
-    waiting_front: &mut Option<usize>,
-) {
+fn clear_waiting(waiting: &mut VecDeque<Waiting>, outstanding: &mut usize) {
     *outstanding = outstanding.saturating_sub(waiting.len());
     waiting.clear();
-    *waiting_since = None;
-    *waiting_front = None;
 }
 
-/// Restarts the stagnation clock whenever the head of the budget queue moves
-/// (design spec §3.4: the cut-off is for a head that makes no progress).
-fn refresh_waiting(
-    waiting: &VecDeque<Waiting>,
-    waiting_since: &mut Option<Instant>,
-    waiting_front: &mut Option<usize>,
-) {
-    match waiting.front().map(|item| item.id) {
-        Some(id) => {
-            if *waiting_front != Some(id) {
-                *waiting_front = Some(id);
-                *waiting_since = Some(Instant::now());
-            }
-        }
-        None => {
-            *waiting_front = None;
-            *waiting_since = None;
+/// Waits for the remaining completion notifications with a deadline.
+///
+/// Returns true when every worker finished. On a stuck worker the threads are
+/// abandoned instead of joined, so the process still exits (design spec §3.4:
+/// the cut-off is the defence line against a stuck decoder or FFI call).
+fn drain_workers(
+    receiver: &std::sync::mpsc::Receiver<Message>,
+    mut outstanding: usize,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while outstanding > 0 && Instant::now() < deadline {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(Message::Finished(_, _, _)) => outstanding = outstanding.saturating_sub(1),
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    outstanding == 0
 }
 
 pub fn run(options: Options) -> i32 {
@@ -628,6 +645,9 @@ fn run_inner(options: Options) -> i32 {
         return 130;
     }
     let plan: Plan = plan::plan(&config);
+    for warning in &plan.warnings {
+        reporter.err(&format!("WARN: {warning}"));
+    }
     if options.interrupt.requested() {
         reporter.err("中断しました。");
         return 130;
@@ -665,8 +685,7 @@ fn run_inner(options: Options) -> i32 {
     let mut record_stats: HashMap<usize, RecordStat> = HashMap::new();
     let mut outstanding: usize = 0usize;
     let mut next_index = 0usize;
-    let mut waiting_since: Option<Instant> = None;
-    let mut waiting_front: Option<usize> = None;
+    let mut last_progress = Instant::now();
     let mut interrupted = false;
     let mut db_failure: Option<String> = None;
     let mut fatal = false;
@@ -690,12 +709,7 @@ fn run_inner(options: Options) -> i32 {
         }
         if !interrupted && options.interrupt.requested() {
             interrupted = true;
-            clear_waiting(
-                &mut waiting,
-                &mut outstanding,
-                &mut waiting_since,
-                &mut waiting_front,
-            );
+            clear_waiting(&mut waiting, &mut outstanding);
         }
         if !interrupted && db_failure.is_none() && !fatal {
             while next_index < plan.jobs.len() && outstanding < window {
@@ -915,6 +929,7 @@ fn run_inner(options: Options) -> i32 {
         };
 
         if let Some(message) = message {
+            last_progress = Instant::now();
             match message {
                 Message::Probed(id, result) => match *result {
                     Err(error) => {
@@ -935,7 +950,14 @@ fn run_inner(options: Options) -> i32 {
                             outstanding = outstanding.saturating_sub(1);
                             continue;
                         }
-                        let estimate = budget::estimate(&probe, 0);
+                        // The file itself is read by the decoder and the
+                        // metadata blocks are buffered, so the size known from
+                        // the planning stat is part of the estimate.
+                        let file_bytes = record_stats
+                            .get(&id)
+                            .map(|stat| stat.size)
+                            .unwrap_or_default();
+                        let estimate = budget::estimate(&probe, file_bytes);
                         if waiting.is_empty() {
                             match budget.grant(estimate) {
                                 Grant::Granted(generation) => {
@@ -966,7 +988,6 @@ fn run_inner(options: Options) -> i32 {
                                 }
                                 Grant::Wait => {
                                     notify(&hook, &format!("budget-wait:{id}"));
-                                    waiting_since = Some(Instant::now());
                                     waiting.push_back(Waiting {
                                         id,
                                         estimate,
@@ -1023,7 +1044,6 @@ fn run_inner(options: Options) -> i32 {
                     outstanding = outstanding.saturating_sub(1);
                     finished_jobs += 1;
                     let job = plan.jobs[id].clone();
-                    let record_source = record_stats.get(&id).copied();
                     match *result {
                         Ok(JobRun::Skipped) => {
                             counts.skipped += 1;
@@ -1032,32 +1052,14 @@ fn run_inner(options: Options) -> i32 {
                                 job.relative_source_display()
                             ));
                         }
-                        Ok(JobRun::Done { warnings, output }) => {
-                            let source_stat = record_source.or_else(|| {
-                                fs::metadata(&job.source)
-                                    .ok()
-                                    .map(|metadata| RecordStat::from_metadata(&metadata))
-                            });
-                            match source_stat {
-                                Some(source_stat) => {
-                                    if let Err(error) =
-                                        db.record(&job, &config, &source_stat, &output)
-                                    {
-                                        db_failure = Some(error.0);
-                                        continue;
-                                    }
-                                }
-                                None => {
-                                    counts.failed += 1;
-                                    reporter.error(
-                                        &job.relative_source_display(),
-                                        &JobError::NotFound(format!(
-                                            "cannot stat '{}'",
-                                            job.source.display()
-                                        )),
-                                    );
-                                    continue;
-                                }
+                        Ok(JobRun::Done {
+                            warnings,
+                            output,
+                            source: source_stat,
+                        }) => {
+                            if let Err(error) = db.record(&job, &config, &source_stat, &output) {
+                                db_failure = Some(error.0);
+                                continue;
                             }
                             match job.action {
                                 Action::Copy => counts.copied += 1,
@@ -1107,24 +1109,14 @@ fn run_inner(options: Options) -> i32 {
                         if finished_jobs >= limit && !interrupted {
                             options.interrupt.request();
                             interrupted = true;
-                            clear_waiting(
-                                &mut waiting,
-                                &mut outstanding,
-                                &mut waiting_since,
-                                &mut waiting_front,
-                            );
+                            clear_waiting(&mut waiting, &mut outstanding);
                         }
                     }
                     if let Some(limit) = options.second_interrupt_after {
                         if finished_jobs >= limit {
                             options.interrupt.request();
                             interrupted = true;
-                            clear_waiting(
-                                &mut waiting,
-                                &mut outstanding,
-                                &mut waiting_since,
-                                &mut waiting_front,
-                            );
+                            clear_waiting(&mut waiting, &mut outstanding);
                         }
                     }
                 }
@@ -1172,14 +1164,10 @@ fn run_inner(options: Options) -> i32 {
                         options.faults.clone(),
                     );
                     spawned.insert(waiting_job.id);
-                    if waiting.is_empty() {
-                        waiting_since = None;
-                    }
                 }
                 Grant::Wait => break,
                 Grant::TooLarge => {
                     let waiting_job = waiting.pop_front().unwrap();
-                    notify(&hook, &format!("budget-grant:{}", waiting_job.id));
                     counts.failed += 1;
                     reporter.error(
                         &plan.jobs[waiting_job.id].relative_source_display(),
@@ -1193,18 +1181,24 @@ fn run_inner(options: Options) -> i32 {
             }
         }
 
-        refresh_waiting(&waiting, &mut waiting_since, &mut waiting_front);
-        if let Some(since) = waiting_since {
-            if since.elapsed() > stagnation_timeout {
+        // The cut-off watches all progress, not only the budget queue: with an
+        // empty queue a stuck worker used to wait forever (design spec §3.4).
+        if outstanding > 0 && last_progress.elapsed() > stagnation_timeout {
+            if waiting.is_empty() {
+                reporter.err(&format!(
+                    "処理が {:.0} 秒間停滞したため終了します",
+                    stagnation_timeout.as_secs_f64()
+                ));
+            } else {
                 reporter.err(&format!(
                     "待ち行列が {:.0} 秒間停滞したため終了します",
                     stagnation_timeout.as_secs_f64()
                 ));
-                // A stuck worker must not keep the process alive.
-                pool.abandon();
-                let _ = db.commit();
-                return 2;
             }
+            // A stuck worker must not keep the process alive.
+            pool.abandon();
+            let _ = db.commit();
+            return 2;
         }
     }
 
@@ -1214,7 +1208,13 @@ fn run_inner(options: Options) -> i32 {
     }
 
     if let Some(message) = db_failure {
-        pool.shutdown();
+        // Fold the in-flight workers like an interrupt, but never wait past the
+        // cut-off for a stuck one.
+        if drain_workers(&receiver, outstanding, stagnation_timeout) {
+            pool.shutdown();
+        } else {
+            pool.abandon();
+        }
         let _ = db.commit();
         reporter.err(&format!("処理履歴DBエラー: {message}"));
         return 2;
@@ -1223,8 +1223,9 @@ fn run_inner(options: Options) -> i32 {
     if interrupted {
         // Record completions that already arrived; leave the rest for the next
         // run (design spec §3.4 interrupt semantics).
+        let drain_deadline = Instant::now() + stagnation_timeout;
         while outstanding > 0 {
-            if options.interrupt.is_second() {
+            if options.interrupt.is_second() || Instant::now() >= drain_deadline {
                 break;
             }
             match receiver.recv_timeout(Duration::from_millis(200)) {
@@ -1236,16 +1237,14 @@ fn run_inner(options: Options) -> i32 {
                     spawned.remove(&id);
                     outstanding = outstanding.saturating_sub(1);
                     let job = plan.jobs[id].clone();
-                    if let Ok(JobRun::Done { warnings, output }) = *result {
-                        let source_stat = record_stats.get(&id).copied().or_else(|| {
-                            fs::metadata(&job.source)
-                                .ok()
-                                .map(|metadata| RecordStat::from_metadata(&metadata))
-                        });
-                        if let Some(source_stat) = source_stat {
-                            if let Err(error) = db.record(&job, &config, &source_stat, &output) {
-                                db_failure = Some(error.0);
-                            }
+                    if let Ok(JobRun::Done {
+                        warnings,
+                        output,
+                        source: source_stat,
+                    }) = *result
+                    {
+                        if let Err(error) = db.record(&job, &config, &source_stat, &output) {
+                            db_failure = Some(error.0);
                         }
                         for warning in warnings {
                             reporter.warn(&job.relative_source_display(), &warning);
@@ -1256,7 +1255,11 @@ fn run_inner(options: Options) -> i32 {
                 Err(_) => break,
             }
         }
-        pool.shutdown();
+        if outstanding == 0 {
+            pool.shutdown();
+        } else {
+            pool.abandon();
+        }
         if options.interrupt.is_second() {
             reporter.err("中断しました。記録済みのファイルは次回再利用されます。");
             return 130;
@@ -1313,6 +1316,25 @@ fn run_inner(options: Options) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_dir_prefers_the_folder_with_a_config() {
+        let dir = std::env::temp_dir().join(format!("img2webp-dirpick-{}", std::process::id()));
+        let exe = dir.join("exe");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        assert_eq!(pick_project_dir(Some(&exe), Some(&work)), exe);
+        std::fs::write(work.join("config.ini"), "").unwrap();
+        assert_eq!(pick_project_dir(Some(&exe), Some(&work)), work);
+        std::fs::write(exe.join("config.ini"), "").unwrap();
+        assert_eq!(pick_project_dir(Some(&exe), Some(&work)), exe);
+        std::fs::remove_file(exe.join("config.ini")).unwrap();
+        std::fs::remove_file(work.join("config.ini")).unwrap();
+        // Nothing found: the executable folder is the place the error names.
+        assert_eq!(pick_project_dir(Some(&exe), Some(&work)), exe);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn ffi_panic_is_fatal_and_other_panics_are_job_failures() {

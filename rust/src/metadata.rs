@@ -70,16 +70,7 @@ pub fn prepare(probe: &Probe, config: &Config, stealth: &str) -> Result<Prepared
         None => None,
     };
     let mut exif = parsed.take().unwrap_or_default();
-    let mut orientation = exif.orientation();
-    if orientation.is_none() {
-        // Fallback: read Orientation directly from the Exif TIFF structure
-        // (the equivalent of Pillow's `getexif()` fallback).
-        if let Some(raw) = probe.exif.as_ref() {
-            if let Ok(other) = Exif::parse(raw) {
-                orientation = other.orientation();
-            }
-        }
-    }
+    let orientation = exif.orientation();
     if matches!(orientation, Some(2..=8)) {
         exif.ifd0.remove(tiff::TAG_ORIENTATION);
     }

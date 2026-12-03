@@ -24,18 +24,18 @@ impl Interrupt {
 
     /// Records a request; returns true when this was the second request.
     pub fn request(&self) -> bool {
-        match self
-            .state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                Some(match current {
-                    NONE => REQUESTED,
-                    _ => SECOND,
-                })
-            }) {
-            Ok(NONE) => false,
-            Ok(_) => true,
-            Err(_) => true,
-        }
+        // The update closure always returns `Some`, so only `Ok` is possible;
+        // the first request reports false, every later one true.
+        !matches!(
+            self.state
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                    Some(match current {
+                        NONE => REQUESTED,
+                        _ => SECOND,
+                    })
+                }),
+            Ok(NONE)
+        )
     }
 
     pub fn requested(&self) -> bool {
@@ -66,27 +66,38 @@ pub struct Interrupted;
 pub fn install_handler(interrupt: &Interrupt) -> bool {
     use std::sync::OnceLock;
     static FLAG: OnceLock<Interrupt> = OnceLock::new();
-    let _ = FLAG.set(interrupt.clone());
+    let installed = FLAG.set(interrupt.clone()).is_ok();
     unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
         if let Some(flag) = FLAG.get() {
             // Only set the flag; never allocate or lock inside the handler.
-            flag.request();
+            // The second request is handed back to the default handler so a
+            // second Ctrl+C terminates the process immediately.
+            if flag.request() {
+                return 0;
+            }
             return 1;
         }
         0
     }
-    unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(handler), 1) != 0 }
+    installed
+        && unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(handler), 1) != 0
+        }
 }
 
 #[cfg(unix)]
 pub fn install_handler(interrupt: &Interrupt) -> bool {
     use std::sync::OnceLock;
     static FLAG: OnceLock<Interrupt> = OnceLock::new();
-    let _ = FLAG.set(interrupt.clone());
+    let installed = FLAG.set(interrupt.clone()).is_ok();
     unsafe extern "C" fn handler(_signal: libc::c_int) {
         if let Some(flag) = FLAG.get() {
-            flag.request();
+            // The second request restores the default action, so a further
+            // Ctrl+C terminates the process.
+            if flag.request() {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
         }
     }
-    unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) != libc::SIG_ERR }
+    installed && unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) != libc::SIG_ERR }
 }
