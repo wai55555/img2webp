@@ -81,7 +81,7 @@ Final state of the Python implementation before the Rust port
 | 2 | BUG-06 の保持可否 | あり | §3.2（置換前 `SetFileTime` で保持） | OK（実機は手動確認） |
 | 3 | BUG-10 の 8bit 化方式 | あり | §3.3（上位バイト / グレーは `min(v,255)`） | OK（`plain16-gray0..6` で画素一致） |
 | 4 | BUG-11 のフィクスチャ化 | あり | §3.4、`optimized.gif` / `apng-standard.png` / `apng-separate.png` が実在し比較で一致 | OK |
-| 5 | pipeline: 3 の記録とコピー記録の双方向互換 | あり | `behaviour::python_database_copy_records_are_reused_and_conversions_rebuilt`（実行して通過） | OK |
+| 5 | pipeline: 4 の記録とコピー記録の双方向互換 | あり | `behaviour::python_database_copy_records_are_reused_and_conversions_rebuilt`（実行して通過） | OK |
 | 6 | ctime の取得可否 | あり | §3.6（Windows は `Metadata::created()`、POSIX は ctime） | OK |
 | 7 | GIF 合成と APNG の読み取り経路（default_image のみを含む） | あり | §3.5、e2e `apng_default_image_is_skipped` / `default_image_only_apng_fails`（通過） | OK |
 | 8 | casefold 差分の列挙（SPEC-02） | あり | §3.6（差分文字の列挙、`src/paths.rs::casefold`） | OK（F 系の一部未対応を明記） |
@@ -351,7 +351,7 @@ exit /b %result%
 | 11 | FFI フラグをスレッドローカル化（誤判定防止） | impl §5-11 |
 | 12 | UNC 出力で WAL 不可時に `journal_mode=DELETE` へフォールバック | impl §5-12 |
 | 13 | テスト用フック（`Options`）を追加、本番に差し替え経路なし | impl §5-13 |
-| 14 | 意図的な変更 1〜14（権限 umask、署名 pipeline 3、16,384px 事前失敗、両方表示、予算、依存版で再変換、16bit APNG 未対応、ERROR 切詰め、競合失敗、2 回目中断で commit なし、UTF-8、整数表記制限、表示失敗を成否に数えない、パニック時 commit なし） | impl §4 |
+| 14 | 意図的な変更 1〜14（権限 umask、署名 pipeline 4、16,384px 事前失敗、両方表示、予算、依存版で再変換、16bit APNG 未対応、ERROR 切詰め、競合失敗、2 回目中断で commit なし、UTF-8、整数表記制限、表示失敗を成否に数えない、パニック時 commit なし） | impl §4 |
 
 いずれも設計書 §5 の枠内（または明示的な追加記録）で、**黙った逸脱ではない**。
 
@@ -616,11 +616,10 @@ $ python3 doc/tools/check_spec_references.py    # all cross references resolve
 | # | 項目 | 状態 |
 | --- | --- | --- |
 | 8-1 | Stealth 16bit 負ケースの 10% 基準 | **解決**（A の実装で 5.3%/3.7% を達成。基準は据え置き） |
-| 8-2 | PNG の CRC 不一致で Pillow と挙動が違う | 未決（現状は Rust が失敗側。`png` クレートの CRC 検証を切るか、意図的な変更として §5 に載せるか） |
-| 8-3 | GIF 頻度の標本調査 | 未実施（実入力フォルダの指定が必要） |
-| 8-4 | FFI 周りの RAII ガード | 未実施（タグ済み成果物を変えるため保留。§6.3 のとおり現行は到達不能） |
-| 8-5 | 比較スクリプトの終了コード | 未実施（§11.4） |
-| 8-2〜8-5 | （2026-11-27 に解決。§12 を参照） | — |
+| 8-2 | PNG の CRC 不一致で Pillow と挙動が違う | **解決**（Pillow に合わせて CRC を計算し直して続行し `WARN`。§12） |
+| 8-3 | GIF 頻度の標本調査 | **解決**（対象外と決定。§12） |
+| 8-4 | FFI 周りの RAII ガード | **解決**（`FfiCall`／`MemoryWriter`／`AnimEncoderGuard` を導入。§12） |
+| 8-5 | 比較スクリプトの終了コード | **解決**（理由付きの想定差分と `--strict` を実装。§12） |
 | 8-6 | 配布 exe の再生成 | 記録済み（`--locked` 確認ビルドで 2026-11-27 20:12 に再生成。本番コードの差分なし。今回の Stealth 変更でさらに再ビルドされる） |
 
 ---
@@ -633,18 +632,20 @@ $ python3 doc/tools/check_spec_references.py    # all cross references resolve
 | --- | --- | --- | --- |
 | 8-2 | **PNG の CRC 不一致は Pillow に合わせる**（CRC を計算し直して続行し `WARN`） | `rust/src/convert.rs::repair_png_crcs`＋`decode_still` の再試行。`decode_still` は警告を受け取る形にした | e2e `png_with_a_bad_chunk_crc_is_converted_with_a_warning`（終了コード 0・WARN・出力あり）。`compare_with_python.py` の `crc-mismatch.png` は **[OK]・出力バイト完全一致**（Python 版 exit 0 と一致）。WARN 文言: `PNG のチャンク CRC が不正でした（IDAT）。Pillow と同じく無視して変換します` |
 | 8-3 | **GIF 頻度の標本調査は対象外** | docs のみ（設計書 §4.2 と §7/9） | 根拠: BUG-01 は Phase 0 で「`GifDecoder` が Pillow と画素完全一致（disposal 合成込み）」と決着済みで、頻度は判断の入力にならない。将来必要になった時点で実入力パスを指定して実施する旨を明記 |
-| 8-4 | **FFI 周りを RAII 化** | `rust/src/webp_encode.rs` に `FfiCall`／`MemoryWriter`／`AnimEncoderGuard` を追加し、手動の `set_ffi_active(false)`・`WebPMemoryWriterClear`・`WebPAnimEncoderDelete` を置き換え | 新テスト `ffi_guard_clears_the_flag_on_unwind`（巻き戻し中にフラグが戻る）。既存の `picture_is_freed_when_the_thread_unwinds`・`ffi_flag_is_thread_local` も通過。正常系の挙動は不変（98 → 99 テストのうち 1 件追加、他は同結果） |
+| 8-4 | **FFI 周りを RAII 化** | `rust/src/webp_encode.rs` に `FfiCall`／`MemoryWriter`／`AnimEncoderGuard` を追加し、手動の `set_ffi_active(false)`・`WebPMemoryWriterClear`・`WebPAnimEncoderDelete` を置き換え | 新テスト `ffi_guard_clears_the_flag_on_unwind`（巻き戻し中にフラグが戻る）。既存の `picture_is_freed_when_the_thread_unwinds`・`ffi_flag_is_thread_local` も通過。正常系の挙動は不変 |
 | 8-5 | **比較スクリプトに合格基準を実装** | `rust/tests/compare_with_python.py` に `EXPECTED_DIFFERENCES`（理由付き）と `--strict` を追加 | 通常実行が **終了コード 0**: `35/37 fixtures equivalent (+2 expected differences, 6 rust-only cases excluded)`。既知の差は 16bit APNG（設計どおりの失敗）と `cmyk-icc.jpg`（ICC 4 バイト差）のみで、それ以外の差は従来どおり失敗 |
 
 ## 12.1 追加変更の回帰確認
 
 ```
-$ cargo test                        # 49 unit + 14 behaviour + 36 e2e = 99 件、失敗 0
-$ cargo test --no-default-features  # 同じ 99 件、失敗 0
+$ cargo test                        # 55 unit + 21 behaviour + 39 e2e = 115 件、失敗 0
+$ cargo test --no-default-features  # 同じ 115 件、失敗 0
 $ python3 doc/tools/check_spec_references.py   # all cross references resolve
 $ .venv/bin/python rust/tests/compare_with_python.py
-  35/37 fixtures equivalent (+2 expected differences, 6 rust-only cases excluded)  exit 0
+  35/37 または 36/37 fixtures equivalent (+2 または +1 expected differences, 6 rust-only cases excluded)  exit 0
 ```
+
+比較の想定差分は、内容が理由と一致する場合だけ救済する（16bit APNG は Rust が失敗し Python が変換する場合のみ）。`cmyk-icc.jpg` の ICC は、差が ICC ヘッダの作成日時（sRGB プロファイルの生成時刻）とプラットフォーム署名（`APPL`／`MSFT`）に限られ、画素が一致する場合だけ許容する。作成時刻の秒が両実装で一致すれば出力はバイト一致になり `36/37（+1）`、一致しなければ `35/37（+2）` になる。
 
 - Stealth の再計測（回帰確認）: 8bit **0.09%**、16bit 256×256 **5.33%**、16bit 1024×1024 **3.66%**（変換本体比）。§11 の是正結果から変化なし
 - 変更した本番コード: `rust/src/convert.rs`（CRC 再試行と警告の受け渡し）、`rust/src/webp_encode.rs`（RAII）。`pipeline` は 4 のまま（CRC 追従は変換内容を変えないため署名は据え置き）

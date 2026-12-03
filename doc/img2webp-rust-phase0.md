@@ -151,7 +151,7 @@ black-box の期待値の読み替え規則: 開発ビルドは出力先が `out
 | BUG-06 の保持可否 | 完了 | §3.2 |
 | BUG-10 の 8bit 化方式 | 完了 | §3.3 |
 | BUG-11 のフィクスチャ化 | 完了 | §3.4、`optimized.gif` / `apng-standard.png` / `apng-separate.png` |
-| pipeline: 3 の記録とコピー記録の双方向互換 | 完了 | `tests/behaviour.rs::python_database_copy_records_are_reused_and_conversions_rebuilt`（Python 製 DB を複製して再利用と一度きりの再変換を確認）。Rust が書いたコピー記録を Python が読む方向は、署名文字列がバイト一致（`src/state.rs` のゴールデンテスト）であることと、Python 製 DB 側の署名も同一文字列であることの両方向で確認 |
+| pipeline: 4 の記録とコピー記録の双方向互換 | 完了 | `tests/behaviour.rs::python_database_copy_records_are_reused_and_conversions_rebuilt`（Python 製 DB を複製して再利用と一度きりの再変換を確認）。Rust が書いたコピー記録を Python が読む方向は、署名文字列がバイト一致（`src/state.rs` のゴールデンテスト）であることと、Python 製 DB 側の署名も同一文字列であることの両方向で確認 |
 | ctime の取得可否 | 完了 | §3.6 |
 | GIF 合成と APNG の読み取り経路 | 完了 | §3.5 |
 | casefold 差分の列挙（SPEC-02） | 完了 | §3.6 |
