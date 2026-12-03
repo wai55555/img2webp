@@ -270,6 +270,30 @@ fn interrupt_with_budget_waiting_jobs_terminates() {
     );
 }
 
+/// A database failure must not wait forever for a worker that is stuck.
+#[test]
+fn database_failure_does_not_wait_for_a_stuck_worker() {
+    let project = Project::new("db-failure-stuck");
+    for index in 0..2 {
+        project.write_input(&format!("image{index}.png"), &no_colour_png("image"));
+    }
+    let probe = probe::probe(&project.input("image0.png")).unwrap();
+    let single = budget::estimate(&probe, 0);
+    let mut options = project.options();
+    // Room for both jobs, so the second one completes and triggers the
+    // injected database failure while the first one hangs.
+    options.budget_override = Some(single * 3);
+    options.parallel_override = Some(2);
+    options.stagnation_timeout = Some(Duration::from_millis(500));
+    options.faults = Some(Arc::new(dispatch::Faults {
+        hang_stage2_for: Some(0),
+        db_failure_after: Some(1),
+        ..dispatch::Faults::default()
+    }));
+    let code = run_with_deadline(options, Duration::from_secs(30));
+    assert_eq!(code, 2, "the DB-error path must end the run");
+}
+
 /// The second interrupt must leave without the final commit even when jobs are
 /// still queued for budget.
 #[test]
@@ -527,6 +551,111 @@ fn startup_cleanup_removes_old_temp_files_but_keeps_tracked_ones() {
     let code = dispatch::run(options);
     assert_eq!(code, 0);
     assert!(fresh_temp.exists(), "tracked temporary file must be kept");
+}
+
+/// The cleanup rules use the file creation time. Filesystems that do not
+/// record one cannot express the condition; say so instead of passing silently.
+fn cleanup_age_is_expressible(path: &Path) -> bool {
+    img2webp::fs_util::creation_time(&fs::metadata(path).unwrap())
+        .and_then(|created| std::time::SystemTime::now().duration_since(created).ok())
+        .map(|age| age > Duration::from_secs(1))
+        .unwrap_or(false)
+}
+
+/// Creates a temporary-shaped leftover whose creation time is `age` ago.
+fn stale_temp(project: &Project, name: &str, age: Duration) -> PathBuf {
+    let path = project.out_dir().join(name);
+    fs::write(&path, b"leftover").unwrap();
+    let when = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .saturating_sub(age);
+    let stat = state::RecordStat {
+        size: 8,
+        mtime_ns: when.as_nanos() as i128,
+        ctime_ns: when.as_nanos() as i128,
+        atime_ns: when.as_nanos() as i128,
+    };
+    img2webp::fs_util::apply_record_times(&path, &stat).unwrap();
+    path
+}
+
+#[test]
+fn startup_cleanup_keeps_recent_leftovers_after_a_clean_run() {
+    let project = Project::new("cleanup-skip");
+    project.write_input("image.png", &no_colour_png("image"));
+    assert_eq!(dispatch::run(project.options()), 0);
+    let leftover = stale_temp(&project, ".img2webp-abcdefgh.webp", Duration::from_secs(120));
+    if !cleanup_age_is_expressible(&leftover) {
+        eprintln!(
+            "SKIP startup_cleanup_keeps_recent_leftovers_after_a_clean_run: \
+             the filesystem does not record a usable creation time"
+        );
+        return;
+    }
+    // The previous run was clean, so only leftovers older than ten times the
+    // minimum age are removed.
+    let mut options = project.options();
+    options.cleanup_min_age = Some(Duration::from_secs(60));
+    assert_eq!(dispatch::run(options), 0);
+    assert!(leftover.exists(), "a recent leftover must be kept");
+}
+
+#[test]
+fn startup_cleanup_removes_leftovers_older_than_ten_times_the_minimum() {
+    let project = Project::new("cleanup-tenfold");
+    project.write_input("image.png", &no_colour_png("image"));
+    assert_eq!(dispatch::run(project.options()), 0);
+    let leftover = stale_temp(&project, ".img2webp-abcdefgh.webp", Duration::from_secs(700));
+    if !cleanup_age_is_expressible(&leftover) {
+        eprintln!(
+            "SKIP startup_cleanup_removes_leftovers_older_than_ten_times_the_minimum: \
+             the filesystem does not record a usable creation time"
+        );
+        return;
+    }
+    let mut options = project.options();
+    options.cleanup_min_age = Some(Duration::from_secs(60));
+    assert_eq!(dispatch::run(options), 0);
+    assert!(
+        !leftover.exists(),
+        "a leftover older than ten times the minimum must be removed"
+    );
+}
+
+#[test]
+fn startup_cleanup_runs_when_another_process_changed_the_database() {
+    let project = Project::new("cleanup-other");
+    project.write_input("image.png", &no_colour_png("image"));
+    assert_eq!(dispatch::run(project.options()), 0);
+    let leftover = stale_temp(&project, ".img2webp-abcdefgh.webp", Duration::from_secs(120));
+    if !cleanup_age_is_expressible(&leftover) {
+        eprintln!(
+            "SKIP startup_cleanup_runs_when_another_process_changed_the_database: \
+             the filesystem does not record a usable creation time"
+        );
+        return;
+    }
+    // Another process added a record: the stored completion count no longer
+    // matches, so the next start must not trust the clean-run marker.
+    let connection = rusqlite::Connection::open(project.db_path()).unwrap();
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO completed_jobs
+             (source_path, destination_path, source_size, source_mtime_ns, source_ctime_ns,
+              output_size, output_mtime_ns, settings)
+             VALUES ('other.webp', 'other.webp', 1, 1, 1, 1, 1, 'x')",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    let mut options = project.options();
+    options.cleanup_min_age = Some(Duration::from_secs(60));
+    assert_eq!(dispatch::run(options), 0);
+    assert!(
+        !leftover.exists(),
+        "cleanup must run when another process changed the database"
+    );
 }
 
 #[test]

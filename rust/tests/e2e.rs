@@ -294,6 +294,31 @@ fn log_paths(project: &Project, run: &Run) -> String {
     )
 }
 
+/// Windows keeps the creation time on replacement; the Python version copies
+/// the input's creation time onto the output (BUG-06).
+#[cfg(windows)]
+#[test]
+fn creation_time_is_preserved() {
+    let project = Project::new("creation-time");
+    let source = project.copy_fixture("text.png");
+    let input_created = fs::metadata(&source).unwrap().created().unwrap();
+    let run = project.run();
+    assert_eq!(run.code, 0, "{}", log_paths(&project, &run));
+    let output = project.out_dir().join("text.webp");
+    let output_created = fs::metadata(&output).unwrap().created().unwrap();
+    assert_eq!(
+        output_created
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        input_created
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        "the output creation time must match the input"
+    );
+}
+
 #[test]
 fn png_metadata_and_timestamps() {
     let project = Project::new("png-metadata");

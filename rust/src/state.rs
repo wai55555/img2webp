@@ -45,22 +45,18 @@ pub struct JobRecord {
     pub settings: String,
 }
 
-/// True when SQLite failed to create the WAL shared-memory file (network
-/// shares). Other I/O errors are reported normally.
-fn is_shared_memory_failure(error: &rusqlite::Error) -> bool {
+/// True when SQLite reported an I/O error while the WAL journal was in use.
+///
+/// Network shares report this with different extended codes (the shared-memory
+/// codes, but also a plain `disk I/O error` such as `SQLITE_IOERR_IN_PAGE`).
+/// Retrying with the rollback journal is safe for any of them; errors that are
+/// not I/O errors are reported normally.
+fn is_network_journal_failure(error: &rusqlite::Error) -> bool {
     const SQLITE_IOERR: i32 = 10;
-    const SQLITE_IOERR_SHMSIZE: i32 = 19 << 8 | SQLITE_IOERR;
-    const SQLITE_IOERR_SHMLOCK: i32 = 20 << 8 | SQLITE_IOERR;
-    const SQLITE_IOERR_SHMMAP: i32 = 21 << 8 | SQLITE_IOERR;
-    const SQLITE_IOERR_SHMOPEN: i32 = 18 << 8 | SQLITE_IOERR;
     match error {
-        rusqlite::Error::SqliteFailure(failure, _) => matches!(
-            failure.extended_code,
-            SQLITE_IOERR_SHMSIZE
-                | SQLITE_IOERR_SHMLOCK
-                | SQLITE_IOERR_SHMMAP
-                | SQLITE_IOERR_SHMOPEN
-        ),
+        rusqlite::Error::SqliteFailure(failure, _) => {
+            failure.extended_code & 0xff == SQLITE_IOERR
+        }
         _ => false,
     }
 }
@@ -238,8 +234,17 @@ impl StateDb {
     pub fn open(path: &Path, commit_every: u32) -> Result<Self, DbError> {
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        let mode: String =
-            connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        // A network share can refuse the WAL shared-memory file with a plain
+        // I/O error while the mode is switched. The database still works with
+        // the rollback journal, so fall back instead of failing the run.
+        let mode: String = match connection.query_row(
+            "PRAGMA journal_mode = WAL",
+            [],
+            |row| row.get(0),
+        ) {
+            Ok(mode) => mode,
+            Err(_) => connection.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?,
+        };
         let mut wal_enabled = mode.eq_ignore_ascii_case("wal");
         connection.execute("PRAGMA synchronous = NORMAL", [])?;
         let mut begun = false;
@@ -247,7 +252,7 @@ impl StateDb {
             // A network share can refuse the WAL shared memory file; the
             // database still works with the rollback journal, so fall back
             // instead of failing (Phase 0 UNC finding).
-            if wal_enabled && is_shared_memory_failure(&error) {
+            if wal_enabled && is_network_journal_failure(&error) {
                 let _: String =
                     connection.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
                 wal_enabled = false;

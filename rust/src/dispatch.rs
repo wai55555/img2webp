@@ -49,6 +49,9 @@ pub struct Faults {
     /// Panic while the worker is marked as inside a libwebp call (simulates an
     /// FFI panic).
     pub panic_in_ffi_for: Option<usize>,
+    /// Report a database failure after this many completed jobs (the
+    /// dispatcher then takes the DB-error path).
+    pub db_failure_after: Option<usize>,
     /// Panic inside the dispatcher after this many completed jobs.
     pub panic_dispatcher_after: Option<usize>,
 }
@@ -1094,6 +1097,15 @@ fn run_inner(options: Options) -> i32 {
                                 counts.failed += 1;
                                 reporter.error(&job.relative_source_display(), &error);
                             }
+                        }
+                    }
+                    if let Some(limit) = options
+                        .faults
+                        .as_ref()
+                        .and_then(|faults| faults.db_failure_after)
+                    {
+                        if finished_jobs >= limit && db_failure.is_none() {
+                            db_failure = Some("injected database failure".to_string());
                         }
                     }
                     if let Some(limit) = options

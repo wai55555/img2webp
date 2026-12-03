@@ -101,3 +101,30 @@ pub fn install_handler(interrupt: &Interrupt) -> bool {
     }
     installed && unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) != libc::SIG_ERR }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_request_is_recorded_as_such() {
+        let interrupt = Interrupt::new();
+        assert!(!interrupt.request());
+        assert!(interrupt.request());
+        assert!(interrupt.is_second());
+        assert_eq!(interrupt.state(), SECOND);
+    }
+
+    #[test]
+    fn installing_the_handler_twice_reports_the_second_installation() {
+        // The first installation registers the handler; a second one cannot
+        // redirect it and must report the failure instead of claiming success.
+        let first = Interrupt::new();
+        assert!(install_handler(&first), "the first installation must succeed");
+        let second = Interrupt::new();
+        assert!(
+            !install_handler(&second),
+            "an installed handler cannot be replaced"
+        );
+    }
+}

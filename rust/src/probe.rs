@@ -703,6 +703,39 @@ mod tests {
     }
 
     #[test]
+    fn oversized_gif_sub_blocks_keep_the_stream_position() {
+        // A comment extension larger than the read limit, followed by an image
+        // descriptor: after the limit the scan must continue at the block
+        // boundary, otherwise the frame count is wrong.
+        let path = temp_path("gif-big-comment");
+        let mut data = b"GIF89a".to_vec();
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&[0x80, 0, 0]); // global colour table, 2 entries
+        data.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        data.extend_from_slice(&[0x21, 0xfe]); // comment extension
+        let blocks = (33 * 1024 * 1024) / 255;
+        let block = [0x41u8; 255];
+        for _ in 0..blocks {
+            data.push(255);
+            data.extend_from_slice(&block);
+        }
+        data.push(0); // block terminator
+        // Two frames, so a scan that resumes inside the comment sees neither.
+        for _ in 0..2 {
+            data.extend_from_slice(&[0x2c, 0, 0, 0, 0, 2, 0, 2, 0, 0]); // image descriptor
+            data.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00]); // image data
+        }
+        data.push(0x3b); // trailer
+        std::fs::write(&path, &data).unwrap();
+        let probe = probe(&path).unwrap();
+        assert_eq!(probe.format, Format::Gif);
+        assert_eq!(probe.frames, 2, "the scan must resume after the limit");
+        assert_eq!((probe.width, probe.height), (2, 2));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn mpo_is_detected_even_with_an_adobe_marker() {
         // MPF in APP2 followed by APP14 (0xEE): the Adobe marker must not reset
         // the MPO flag.
