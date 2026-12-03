@@ -232,8 +232,13 @@ fn interrupt_with_budget_waiting_jobs_terminates() {
     let single = budget::estimate(&probe, 0);
     let mut options = project.options();
     options.budget_override = Some(single + single / 8);
-    options.parallel_override = Some(1);
+    // Two workers plus a slow commit keep the other jobs in the queue when the
+    // first completion (and with it the interrupt) arrives.
+    options.parallel_override = Some(2);
     options.interrupt_after = Some(1);
+    options.commit_hook = Some(Arc::new(|_: &Path| {
+        std::thread::sleep(Duration::from_millis(150));
+    }));
     let code = run_with_deadline(options, Duration::from_secs(30));
     assert_eq!(code, 130);
     // Finished jobs are recorded, the queued ones are left for the next run.
