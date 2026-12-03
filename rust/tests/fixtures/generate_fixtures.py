@@ -50,7 +50,7 @@ def make_png(
     bpp = channels * sample_bytes
     rows = [bytearray([128] * (width * bpp)) for _ in range(height)]
     if compression == "gzip":
-        data = gzip.compress(payload)
+        data = gzip.compress(payload, mtime=0)
     elif compression == "zlib":
         data = zlib.compress(payload)
     else:
@@ -207,10 +207,30 @@ def write_gifs() -> None:
     )
 
 
+def write_cmyk_icc_jpeg() -> None:
+    """A CMYK JPEG with an embedded ICC profile.
+
+    The checked-in fixture carries a large profile that Pillow cannot
+    synthesize reproducibly (lcms2 stamps the creation time), so it is kept as
+    a checked-in binary and only created when it is missing.
+    """
+    path = HERE / "cmyk-icc.jpg"
+    if path.exists():
+        return
+    profile = ImageCms.createProfile("sRGB")
+    icc = ImageCms.ImageCmsProfile(profile).tobytes()
+    image = Image.new("CMYK", (8, 6))
+    for y in range(6):
+        for x in range(8):
+            image.putpixel((x, y), ((x * 32) % 256, (y * 40) % 256, 64, 32))
+    image.save(path, icc_profile=icc)
+
+
 def write_jpegs() -> None:
     exif = piexif.dump({"0th": {piexif.ImageIFD.Orientation: 6}})
     Image.new("RGB", (2, 3), "green").save(HERE / "rotated.jpg", exif=exif)
     Image.new("CMYK", (4, 4), (0, 200, 0, 0)).save(HERE / "cmyk.jpg")
+    write_cmyk_icc_jpeg()
     Image.new("RGB", (4, 4), "red").save(HERE / "plain.jpg")
     Image.new("L", (4, 4), 128).save(HERE / "gray.jpg")
     try:
@@ -469,9 +489,9 @@ def write_misc() -> None:
 def write_crc_mismatch() -> None:
     """A PNG whose IDAT CRC is wrong (design spec §3.4: PNG の CRC 不一致).
 
-    The pixel data itself is valid, so only a CRC check can reject the file.
-    Pillow (libpng) raises `Broken PNG file`; the Rust side must fail the job
-    instead of converting.
+    The pixel data itself is valid. Pillow's reader does not verify chunk CRCs
+    and converts the file; the Rust side recomputes the CRC, converts it and
+    reports a warning, so the two implementations agree.
     """
     width, height = 2, 2
     rows = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))

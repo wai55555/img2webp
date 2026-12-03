@@ -7,7 +7,9 @@ bytes. Run with a Windows Python so both implementations use the same OS:
     C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python310\\python.exe \
         rust\\tests\\benchmark.py
 
-The results are appended to `doc/img2webp-rust-phase0.md`.
+The results are written to `.bench/results.json` (`--sweep` writes
+`.bench/sweep.json`); they are copied into `doc/img2webp-rust-phase0.md` by
+hand.
 
 This script only measures and records. Comparing the numbers with the §4.2
 acceptance criteria (still-image batches at least 2x faster, no category more
@@ -221,6 +223,11 @@ def run_measured(command: list[str], project: Path) -> tuple[float, int]:
         time.sleep(0.01)
     elapsed = time.perf_counter() - start
     peak = max(peak, peak_working_set(process.pid))
+    if process.returncode != 0:
+        # A failed run must not be recorded as a measurement.
+        raise SystemExit(
+            f"measured command failed ({process.returncode}): {' '.join(map(str, command))}"
+        )
     return elapsed, peak
 
 

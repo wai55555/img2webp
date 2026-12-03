@@ -14,8 +14,13 @@
 //!
 //! The pipeline mirrors `convert::convert()` for still images: probe → decode
 //! → Stealth → metadata preparation → orientation / colour normalisation →
-//! encode → metadata mux → write → post-save verification. Animation inputs
-//! are skipped (they are covered by `tests/benchmark.py`).
+//! encode → metadata mux → write → post-save verification. The same conditions
+//! as the real pipeline are applied: no Stealth scan when `[preserve] stealth`
+//! is off, when metadata is not preserved or when the 16-bit pixel cap is
+//! exceeded, and no mux/verification when metadata is not preserved.
+//! Animations (any APNG with an `acTL` chunk) are reported on stderr and are
+//! not measured here; they are covered by `tests/bench_memory.py` and
+//! `tests/benchmark.py`.
 //!
 //! Usage (from the repository root):
 //!
@@ -25,7 +30,7 @@
 //! ```
 //!
 //! Output: one CSV row per file (medians over `runs`) and a summary block per
-//! directory on stderr.
+//! directory on stderr. Files that cannot be profiled are reported there too.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -92,6 +97,21 @@ fn encode_settings(config: &Config) -> EncodeSettings {
     }
 }
 
+/// True when the real pipeline would scan this input (mirrors `convert`).
+fn scan_stealth(probe: &probe::Probe, config: &Config, stealth_on: bool) -> bool {
+    if !stealth_on || !config.stealth || !config.preserve_metadata {
+        return false;
+    }
+    if probe.format != Format::Png || probe.bit_depth != 16 {
+        return true;
+    }
+    if config.stealth_max_pixels <= 0 {
+        return true;
+    }
+    let pixels = probe.width as i64 * probe.height as i64;
+    pixels <= config.stealth_max_pixels
+}
+
 fn run_once(
     source: &Path,
     config: &Config,
@@ -112,19 +132,6 @@ fn run_once(
     if probed.format != Format::Png {
         return None;
     }
-    if probed.frames > 1 && probed.is_apng {
-        // Animations are measured by `tests/bench_memory.py`; only the memory
-        // estimate is reported here so H4 can be judged.
-        let estimate = budget::estimate(&probed, 0);
-        eprintln!(
-            "ANIMATION estimate_bytes={estimate} frames={} size={}x{} file={}",
-            probed.frames,
-            probed.width,
-            probed.height,
-            source.display()
-        );
-        return None;
-    }
     let decoded = {
         let t = Instant::now();
         let mut decode_warnings: Vec<String> = Vec::new();
@@ -137,10 +144,9 @@ fn run_once(
         Decoded::Pixels(pixels, mode) => (pixels, mode),
         Decoded::Cmyk(_) => return None,
     };
-    let first_frame = pixels.clone();
     let hidden = {
         let t = Instant::now();
-        let hidden = if stealth_on {
+        let hidden = if scan_stealth(&probed, config, stealth_on) {
             stealth::stealth_text(&probed, source, Some(&pixels), &interrupt)
         } else {
             String::new()
@@ -154,7 +160,6 @@ fn run_once(
         stages.prepare = ms(t);
         prepared
     };
-    drop(first_frame);
     let (pixels, output_icc) = {
         let t = Instant::now();
         let pixels = color::apply_orientation(pixels, prepared.orientation);
@@ -170,63 +175,98 @@ fn run_once(
         encoded
     };
     drop(pixels);
-    let muxed = {
-        let t = Instant::now();
-        let exif_bytes = prepared
-            .exif
-            .as_ref()
-            .filter(|exif| exif.has_data())
-            .map(|exif| exif.serialize());
-        let metadata = OutputMetadata {
-            exif: exif_bytes.as_deref(),
-            icc: output_icc.as_deref(),
-            xmp: prepared.xmp.as_deref(),
+    // `convert::finish()` skips the mux and the read-back when metadata is not
+    // preserved, so the profiler must not charge that work either.
+    let output = if config.preserve_metadata {
+        let muxed = {
+            let t = Instant::now();
+            let exif_bytes = prepared
+                .exif
+                .as_ref()
+                .filter(|exif| exif.has_data())
+                .map(|exif| exif.serialize());
+            let metadata = OutputMetadata {
+                exif: exif_bytes.as_deref(),
+                icc: output_icc.as_deref(),
+                xmp: prepared.xmp.as_deref(),
+            };
+            let muxed = if metadata.is_empty() {
+                encoded
+            } else {
+                webp_encode::mux_metadata(encoded, &metadata, width, height).ok()?
+            };
+            stages.mux = ms(t);
+            muxed
         };
-        let muxed = if metadata.is_empty() {
-            encoded
-        } else {
-            webp_encode::mux_metadata(encoded, &metadata, width, height).ok()?
-        };
-        stages.mux = ms(t);
+        {
+            let t = Instant::now();
+            std::fs::write(destination, &muxed).ok()?;
+            stages.write = ms(t);
+        }
+        {
+            let t = Instant::now();
+            let read = std::fs::read(destination).ok()?;
+            let parsed = webp_encode::read_metadata(&read).ok()?;
+            let _ = metadata::verify(
+                &parsed,
+                prepared.exif.as_ref(),
+                output_icc.as_deref(),
+                prepared.xmp.as_deref(),
+            )
+            .ok()?;
+            stages.verify = ms(t);
+        }
         muxed
-    };
-    {
+    } else {
         let t = Instant::now();
-        std::fs::write(destination, &muxed).ok()?;
+        std::fs::write(destination, &encoded).ok()?;
         stages.write = ms(t);
-    }
-    {
-        let t = Instant::now();
-        let read = std::fs::read(destination).ok()?;
-        let parsed = webp_encode::read_metadata(&read).ok()?;
-        let _ = metadata::verify(
-            &parsed,
-            prepared.exif.as_ref(),
-            output_icc.as_deref(),
-            prepared.xmp.as_deref(),
-        )
-        .ok()?;
-        stages.verify = ms(t);
-    }
+        encoded
+    };
+    drop(output);
     stages.total = ms(start);
     Some(stages)
 }
 
-fn files_in(directory: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = match std::fs::read_dir(directory) {
-        Ok(entries) => entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .map(|extension| extension.eq_ignore_ascii_case("png"))
-                    .unwrap_or(false)
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+fn files_in(directory: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = std::fs::read_dir(directory)
+        .map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!("cannot read an entry of {}: {error}", directory.display())
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path
+            .extension()
+            .map(|extension| extension.eq_ignore_ascii_case("png"))
+            .unwrap_or(false)
+        {
+            files.push(path);
+        }
+    }
     files.sort();
-    files
+    Ok(files)
+}
+
+/// Quotes a CSV field (RFC 4180) so names with commas or quotes stay readable.
+fn csv_field(text: &str) -> String {
+    if text
+        .chars()
+        .any(|ch| ch == ',' || ch == '"' || ch == '\n' || ch == '\r')
+    {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+fn usage() -> ! {
+    eprintln!("usage: profile_pipeline [--stealth on|off] [--runs N] [--config PATH] <dir>...");
+    std::process::exit(2);
 }
 
 fn main() {
@@ -238,25 +278,44 @@ fn main() {
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--stealth" => {
-                stealth_on = matches!(arguments.next().as_deref(), Some("on"));
+                let Some(value) = arguments.next() else {
+                    eprintln!("--stealth needs on or off");
+                    usage();
+                };
+                stealth_on = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => {
+                        eprintln!("unknown --stealth value: {other}");
+                        usage();
+                    }
+                };
             }
             "--runs" => {
-                runs = arguments
-                    .next()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(5);
+                let Some(value) = arguments.next() else {
+                    eprintln!("--runs needs a positive integer");
+                    usage();
+                };
+                runs = match value.parse::<usize>() {
+                    Ok(0) | Err(_) => {
+                        eprintln!("--runs must be a positive integer: {value}");
+                        usage();
+                    }
+                    Ok(value) => value,
+                };
             }
             "--config" => {
-                if let Some(value) = arguments.next() {
-                    config_path = PathBuf::from(value);
-                }
+                let Some(value) = arguments.next() else {
+                    eprintln!("--config needs a path");
+                    usage();
+                };
+                config_path = PathBuf::from(value);
             }
             other => directories.push(PathBuf::from(other)),
         }
     }
     if directories.is_empty() {
-        eprintln!("usage: profile_pipeline [--stealth on|off] [--runs N] [--config PATH] <dir>...");
-        std::process::exit(2);
+        usage();
     }
     let project_dir = config_path
         .parent()
@@ -280,21 +339,66 @@ fn main() {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| directory.display().to_string());
-        let files = files_in(directory);
+        let files = match files_in(directory) {
+            Ok(files) => files,
+            Err(error) => {
+                eprintln!("{error}");
+                std::fs::remove_dir_all(&scratch).ok();
+                std::process::exit(2);
+            }
+        };
         let mut totals = Stages::default();
         let mut count = 0usize;
         let mut estimate_total: u64 = 0;
+        let mut skipped = 0usize;
         for file in &files {
-            let mut samples: Vec<Stages> = Vec::new();
+            let probe = match probe::probe(file) {
+                Ok(probe) => probe,
+                Err(error) => {
+                    eprintln!("SKIP {}: cannot read the header: {error}", file.display());
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let estimate = budget::estimate(&probe, file.metadata().map(|m| m.len()).unwrap_or(0));
+            estimate_total += estimate;
+            // Any APNG (acTL present) goes through the frame path in the real
+            // pipeline, including the default image with a single frame.
+            if probe.format == Format::Png && probe.is_apng {
+                eprintln!(
+                    "ANIMATION estimate_bytes={estimate} frames={} default_image={} size={}x{} file={}",
+                    probe.frames,
+                    probe.apng_default_image,
+                    probe.width,
+                    probe.height,
+                    file.display()
+                );
+                continue;
+            }
             // Warm-up run: the first iteration pays for the OS file cache.
-            let _ = run_once(file, &config, &settings, stealth_on, &destination);
+            if run_once(file, &config, &settings, stealth_on, &destination).is_none() {
+                eprintln!("SKIP {}: could not profile this file", file.display());
+                skipped += 1;
+                continue;
+            }
+            let mut samples: Vec<Stages> = Vec::new();
+            let mut failed_runs = 0usize;
             for _ in 0..runs {
-                if let Some(stages) = run_once(file, &config, &settings, stealth_on, &destination) {
-                    samples.push(stages);
+                match run_once(file, &config, &settings, stealth_on, &destination) {
+                    Some(stages) => samples.push(stages),
+                    None => failed_runs += 1,
                 }
             }
             if samples.is_empty() {
+                eprintln!("SKIP {}: every measured run failed", file.display());
+                skipped += 1;
                 continue;
+            }
+            if failed_runs > 0 {
+                eprintln!(
+                    "WARN {}: {failed_runs} of {runs} measured runs failed and are excluded",
+                    file.display()
+                );
             }
             let column = |pick: fn(&Stages) -> f64| {
                 let mut values: Vec<f64> = samples.iter().map(pick).collect();
@@ -310,10 +414,6 @@ fn main() {
             let write_ms = column(|sample| sample.write);
             let verify_ms = column(|sample| sample.verify);
             let total_ms = column(|sample| sample.total);
-            let estimate = probe::probe(file)
-                .map(|probe| budget::estimate(&probe, 0))
-                .unwrap_or(0);
-            estimate_total += estimate;
             if first_row {
                 println!(
                     "dir,file,estimate_bytes,probe_ms,decode_ms,stealth_ms,prepare_ms,color_ms,encode_ms,mux_ms,write_ms,verify_ms,stage_sum_ms,total_ms"
@@ -330,8 +430,14 @@ fn main() {
                 + write_ms
                 + verify_ms;
             println!(
-                "{label},{},{estimate},{probe_ms:.3},{decode_ms:.3},{stealth_ms:.3},{prepare_ms:.3},{color_ms:.3},{encode_ms:.3},{mux_ms:.3},{write_ms:.3},{verify_ms:.3},{stage_sum:.3},{total_ms:.3}",
-                file.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default(),
+                "{},{},{estimate},{probe_ms:.3},{decode_ms:.3},{stealth_ms:.3},{prepare_ms:.3},{color_ms:.3},{encode_ms:.3},{mux_ms:.3},{write_ms:.3},{verify_ms:.3},{stage_sum:.3},{total_ms:.3}",
+                csv_field(&label),
+                csv_field(
+                    &file
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                ),
             );
             totals.probe += probe_ms;
             totals.decode += decode_ms;
@@ -347,7 +453,7 @@ fn main() {
         }
         let body = totals.total - totals.stealth;
         eprintln!(
-            "SUMMARY stealth={} dir={label} files={count} total_ms={:.3} stage_sum_ms={:.3} probe={:.3} decode={:.3} stealth={:.3} prepare={:.3} color={:.3} encode={:.3} mux={:.3} write={:.3} verify={:.3} stealth_share_of_total={:.2}% stealth_over_body={:.2}% estimate_total_bytes={estimate_total}",
+            "SUMMARY stealth={} dir={label} files={count} skipped={skipped} total_ms={:.3} stage_sum_ms={:.3} probe={:.3} decode={:.3} stealth={:.3} prepare={:.3} color={:.3} encode={:.3} mux={:.3} write={:.3} verify={:.3} stealth_share_of_total={:.2}% stealth_over_body={:.2}% estimate_total_bytes={estimate_total}",
             if stealth_on { "on" } else { "off" },
             totals.total,
             totals.sum(),

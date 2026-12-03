@@ -2,7 +2,8 @@
 
 For every fixture both implementations convert the same input with the same
 `config.ini`, then the outputs are compared: exit code, progress output,
-destination names, animation metadata, Exif/ICC/XMP and pixels.
+destination names, animation metadata (frame count, loop, durations,
+background), Exif (scope documented on `describe_exif`), ICC, XMP and pixels.
 
 Usage (from the repository root):
 
@@ -127,6 +128,24 @@ def compare_pixels(expected: Image.Image, actual: Image.Image) -> tuple[int, int
 
 
 def describe_exif(info: dict) -> dict:
+    """The Exif fields compared between the two outputs.
+
+    Scope: the generated text (UserComment/XPComment, the part the tools
+    write), the set of tag IDs in the 0th and Exif IFDs, and the orientation.
+    The values of the other tags and the thumbnail are not compared here; the
+    Rust side checks those with `metadata::verify` (which warns instead of
+    failing, matching the Python version). Extend this function if a full
+    value comparison is needed.
+    """
+    """The Exif fields compared between the two outputs.
+
+    Scope: the generated text (UserComment/XPComment, the part the tools
+    write), the set of tag IDs in the 0th and Exif IFDs, and the orientation.
+    The values of the other tags and the thumbnail are not compared here; the
+    Rust side checks those with `metadata::verify` (which warns instead of
+    failing, matching the Python version). Extend this function if a full
+    value comparison is needed.
+    """
     raw = info.get("exif")
     if not raw:
         return {}
@@ -208,17 +227,19 @@ def patched_config(patches: dict[str, str], for_python: bool = False) -> bytes:
 def expected_difference(
     name: str, tag: str, report: dict, problems: list[str]
 ) -> str | None:
-    if (name, tag) == ("apng-16bit.png", ""):
-        # Rust must fail the job and Python must convert it. Anything else
-        # (for example Rust succeeding, or a different exit code) is a real
-        # difference.
-        if (
-            report["exit"] == [0, 1]
-            and report["names"][0] == ["apng-16bit.webp"]
-            and report["names"][1] == []
-        ):
-            return "16bit APNG is unsupported by design (Rust fails the job, Python converts)"
-        return None
+    if name == "apng-16bit.png":
+        # Rust must fail the job with the 16-bit APNG message and Python must
+        # convert it. Any other difference of the same fixture (a different
+        # exit code, Rust succeeding, a missing Python output, a different
+        # failure reason) still fails the run. The reason applies to every
+        # variant, not only the default one.
+        if report["exit"] != [0, 1]:
+            return None
+        if report["names"][0] != ["apng-16bit.webp"] or report["names"][1] != []:
+            return None
+        if not any("16bit" in line for line in report["rs_stderr"]):
+            return None
+        return "16bit APNG is unsupported by design (Rust fails the job, Python converts)"
     if (name, tag) == ("cmyk-icc.jpg", "jpeg-convert"):
         # Only the ICC header may differ: the creation date/time (bytes 24-35)
         # and the profile platform signature (bytes 40-43). Pixels, names, exit
@@ -332,6 +353,11 @@ def compare_fixture(name: str, root: Path, patches: dict[str, str] = None, tag: 
         rs_frames = image_frames(rs_path)
         entry["frames"] = [len(py_frames), len(rs_frames)]
         entry["loop"] = [py_frames[0][1].get("loop"), rs_frames[0][1].get("loop")]
+        if len(py_frames) > 1 or len(rs_frames) > 1:
+            entry["background"] = [
+                py_frames[0][1].get("background"),
+                rs_frames[0][1].get("background"),
+            ]
         entry["durations"] = [
             [info.get("duration") for _, info in py_frames],
             [info.get("duration") for _, info in rs_frames],
@@ -429,6 +455,11 @@ def main() -> int:
                 problems.append(f"{entry['file']}: frames {entry['frames']}")
             if entry.get("loop") and entry["loop"][0] != entry["loop"][1]:
                 problems.append(f"{entry['file']}: loop {entry['loop']}")
+            if (
+                entry.get("background")
+                and entry["background"][0] != entry["background"][1]
+            ):
+                problems.append(f"{entry['file']}: background {entry['background']}")
             if entry.get("durations") and entry["durations"][0] != entry["durations"][1]:
                 problems.append(f"{entry['file']}: durations {entry['durations']}")
             if entry.get("exif") and entry["exif"][0] != entry["exif"][1]:

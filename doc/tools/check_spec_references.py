@@ -25,7 +25,33 @@ ISSUE_DEFINITION = re.compile(r"^####\s+((?:BUG|PERF|SPEC)-\d{2})\b", re.MULTILI
 SECTION_REFERENCE = re.compile(r"§\s*(\d+(?:\.\d+)*)")
 ISSUE_REFERENCE = re.compile(r"\b((?:BUG|PERF|SPEC)-\d{2})\b")
 DECISION_POINT = re.compile(r"\b(D-[A-Z]+)\b")
-NUMBERED_ITEM = re.compile(r"§\s*7\s*項目\s*(\d)")
+NUMBERED_ITEM = re.compile(r"§\s*7\s*項目\s*(\d+)")
+
+# The decision points the spec is allowed to reference. A typo such as D-LOK
+# is reported instead of being accepted as "some D-* id".
+KNOWN_DECISION_POINTS = {
+    "D-CMS",
+    "D-ENC",
+    "D-EXIF",
+    "D-INI",
+    "D-LIMIT",
+    "D-LOCK",
+    "D-MEM",
+    "D-MUX",
+    "D-PAR",
+    "D-SIG",
+    "D-TIME",
+}
+
+
+def section_body(text: str, number: str) -> str:
+    """The body of `## <number>.`, without the following top-level section."""
+    match = re.search(rf"^##\s+{re.escape(number)}\.", text, re.MULTILINE)
+    if not match:
+        return ""
+    rest = text[match.end() :]
+    following = re.search(r"^##\s", rest, re.MULTILINE)
+    return rest[: following.start()] if following else rest
 
 
 def main() -> int:
@@ -38,11 +64,7 @@ def main() -> int:
         if match:
             headings[match.group(2)] = line.strip()
     defined_issues = set(ISSUE_DEFINITION.findall(text))
-    defined_decisions = set(DECISION_POINT.findall(text))
 
-    # References inside the numbered sections (skip the bibliography). The
-    # decision-point list in §6 counts as a definition, so D-* ids only need to
-    # appear at least twice.
     problems = []
     for number in sorted(set(SECTION_REFERENCE.findall(text))):
         if number not in headings:
@@ -50,17 +72,26 @@ def main() -> int:
     for issue in sorted(set(ISSUE_REFERENCE.findall(text))):
         if issue not in defined_issues:
             problems.append(f"{issue} has no '#### {issue}' definition")
-    for decision in sorted(defined_decisions):
+    for decision in sorted(set(DECISION_POINT.findall(text))):
+        if decision not in KNOWN_DECISION_POINTS:
+            problems.append(f"{decision} is not a known decision point")
+            continue
+        # One occurrence is the reference itself; the decision summary in §9.1
+        # (or the §3 decision-point list) is the definition.
         occurrences = len(re.findall(rf"\b{decision}\b", text))
         if occurrences < 2:
             problems.append(f"{decision} is referenced but never defined")
-    for item in sorted(set(NUMBERED_ITEM.findall(text))):
-        if not re.search(rf"^{item}\.\s", text, re.MULTILINE):
-            problems.append(f"§7 項目{item} has no numbered definition")
+    section_seven = section_body(text, "7")
+    for item in sorted(set(NUMBERED_ITEM.findall(text)), key=int):
+        if not re.search(rf"^\s*{item}\.\s", section_seven, re.MULTILINE):
+            problems.append(f"§7 項目{item} has no numbered definition in §7")
 
     print(f"headings: {len(headings)}")
     print(f"issue definitions: {len(defined_issues)} -> {', '.join(sorted(defined_issues))}")
-    print(f"decision points: {len(defined_decisions)} -> {', '.join(sorted(defined_decisions))}")
+    print(
+        f"decision points: {len(KNOWN_DECISION_POINTS)} -> "
+        f"{', '.join(sorted(KNOWN_DECISION_POINTS))}"
+    )
     if problems:
         print(f"\n{len(problems)} unresolved reference(s):")
         for problem in problems:

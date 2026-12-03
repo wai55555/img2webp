@@ -13,8 +13,8 @@ The hypotheses:
   parallelism shortens the total by 10% or more.
 
 Every run starts from a fresh output folder and state database (otherwise the
-second run would only measure reuse). Inputs are not copied: `input_dir` is set
-to an absolute path.
+second run would only measure reuse). The corpus is copied into each run's
+project folder with its directory structure, so nested inputs are measured too.
 
 Usage (from the repository root, on Windows so both sides see one OS):
 
@@ -83,6 +83,8 @@ def run_once(project: Path, jobs: int, copy_jpeg: bool) -> float:
         cwd=project,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=600,
     )
     elapsed = time.perf_counter() - start
@@ -113,14 +115,15 @@ def main() -> int:
     label = arguments.label or corpus.name
     if not corpus.is_dir():
         raise SystemExit(f"missing corpus: {corpus}")
+    if arguments.runs < 1:
+        raise SystemExit("--runs must be a positive integer")
+    if not arguments.jobs or any(jobs < 1 for jobs in arguments.jobs):
+        raise SystemExit("--jobs must be a list of positive integers")
     report = {"label": label, "corpus": str(corpus), "runs": arguments.runs, "jobs": {}}
     with tempfile.TemporaryDirectory(prefix="img2webp-bench-") as temporary:
         project = Path(temporary)
         inputs = project / "inputs"
-        inputs.mkdir()
-        for item in corpus.iterdir():
-            if item.is_file():
-                (inputs / item.name).write_bytes(item.read_bytes())
+        shutil.copytree(corpus, inputs)
         for jobs in arguments.jobs:
             times = []
             for _ in range(arguments.runs):

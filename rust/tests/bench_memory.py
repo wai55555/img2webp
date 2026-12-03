@@ -114,7 +114,12 @@ def main() -> int:
     parser.add_argument("--frames", type=int, default=60)
     parser.add_argument("--side", type=int, default=512)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--timeout", type=int, default=3600)
     arguments = parser.parse_args()
+    if arguments.frames < 1 or arguments.side < 1 or arguments.runs < 1:
+        raise SystemExit("--frames, --side and --runs must be positive integers")
+    if arguments.timeout < 1:
+        raise SystemExit("--timeout must be a positive number of seconds")
     if not RUST_EXE.exists():
         raise SystemExit(f"missing release binary: {RUST_EXE}")
     with tempfile.TemporaryDirectory(prefix="img2webp-mem-") as temporary:
@@ -140,9 +145,19 @@ def main() -> int:
                 errors="replace",
             )
             peak = 0
+            deadline = start + arguments.timeout
             while process.poll() is None:
+                if time.perf_counter() > deadline:
+                    process.kill()
+                    process.communicate()
+                    raise SystemExit(
+                        f"the conversion did not finish within {arguments.timeout}s"
+                    )
                 peak = max(peak, peak_working_set(process.pid))
                 time.sleep(0.005)
+            # Short runs can finish between two samples; read the peak once more
+            # while the process handle is still open.
+            peak = max(peak, peak_working_set(process.pid))
             stdout, stderr = process.communicate()
             elapsed = time.perf_counter() - start
             if process.returncode != 0:
