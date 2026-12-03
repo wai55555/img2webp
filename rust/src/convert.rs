@@ -175,7 +175,7 @@ fn luma_alpha_to_rgba(image: &image::ImageBuffer<image::LumaA<u8>, Vec<u8>>) -> 
 pub fn decode_still(
     path: &Path,
     probe: &Probe,
-    interrupt: &Interrupt,
+    _interrupt: &Interrupt,
     warnings: &mut Vec<String>,
 ) -> Result<Decoded, JobError> {
     match probe.format {
@@ -253,18 +253,12 @@ pub fn decode_still(
                 )),
             }
         }
-        Format::Gif => {
-            let frames = animation::decode_frames(path, probe, interrupt, None)?;
-            let first = frames.into_iter().next().ok_or_else(|| {
-                JobError::Conversion("保存できるフレームがありません".to_string())
-            })?;
-            Ok(Decoded::Pixels(
-                first,
-                SourceMode::Palette {
-                    transparency: probe.transparency,
-                },
-            ))
-        }
+        // GIF is decoded by the animation path only; decoding it here as well
+        // would read every frame twice (the result was only used by the
+        // Stealth scan, which GIF never has).
+        Format::Gif => Err(JobError::Conversion(
+            "GIF はフレーム経路で処理します".to_string(),
+        )),
         Format::Unknown => Err(JobError::Unidentified(format!(
             "cannot identify image file '{}'",
             path.display()
@@ -318,6 +312,7 @@ fn encode_settings(config: &Config) -> EncodeSettings {
 pub fn convert(
     source: &Path,
     destination: &Path,
+    output_file: &mut File,
     config: &Config,
     probe: &Probe,
     interrupt: &Interrupt,
@@ -352,23 +347,6 @@ pub fn convert(
     }
 
     let mut warnings: Vec<String> = Vec::new();
-    let decoded = decode_still(source, probe, interrupt, &mut warnings)?;
-    let first_pixels = match &decoded {
-        Decoded::Pixels(pixels, _) => Some(pixels.clone()),
-        Decoded::Cmyk(_) => None,
-    };
-    let hidden = if !config.stealth {
-        warnings.push(
-            "Stealth PNG Info の読み取りが設定で無効になっているため、隠しテキストは引き継ぎません"
-                .to_string(),
-        );
-        String::new()
-    } else if skip_stealth_scan(probe, config, &mut warnings) {
-        String::new()
-    } else {
-        stealth::stealth_text(probe, source, first_pixels.as_ref(), interrupt)
-    };
-    let prepared = metadata::prepare(probe, config, &hidden).map_err(JobError::Conversion)?;
     let start_index = if probe.format == Format::Png && probe.is_apng && probe.apng_default_image {
         1
     } else {
@@ -385,15 +363,52 @@ pub fn convert(
             "保存できるフレームがありません".to_string(),
         ));
     }
-    let animation_frames = if probe.format == Format::Gif || is_apng_animation {
+    // GIF has a single decoding pass: the frame list serves both the Stealth
+    // anchor and the conversion. Everything else is opened as a still image
+    // first (the APNG default image is the frame the Stealth scan anchors on).
+    let decoded = if probe.format == Format::Gif {
+        None
+    } else {
+        Some(decode_still(source, probe, interrupt, &mut warnings)?)
+    };
+    let mut animation_frames = if probe.format == Format::Gif {
         animation::decode_frames(source, probe, interrupt, budget)?
     } else {
         Vec::new()
     };
-    if is_apng_animation && animation_frames.is_empty() {
+    if probe.format == Format::Gif && animation_frames.is_empty() {
         return Err(JobError::Conversion(
             "保存できるフレームがありません".to_string(),
         ));
+    }
+    let hidden = if !config.stealth {
+        warnings.push(
+            "Stealth PNG Info の読み取りが設定で無効になっているため、隠しテキストは引き継ぎません"
+                .to_string(),
+        );
+        String::new()
+    } else if !config.preserve_metadata {
+        // The hidden text would be discarded with the rest of the metadata, so
+        // the scan (which re-reads a 16-bit PNG) is not worth running.
+        String::new()
+    } else if skip_stealth_scan(probe, config, &mut warnings) {
+        String::new()
+    } else {
+        let first_frame = match decoded.as_ref() {
+            Some(Decoded::Pixels(pixels, _)) => Some(pixels),
+            Some(Decoded::Cmyk(_)) => None,
+            None => animation_frames.first(),
+        };
+        stealth::stealth_text(probe, source, first_frame, interrupt)
+    };
+    let prepared = metadata::prepare(probe, config, &hidden).map_err(JobError::Conversion)?;
+    if is_apng_animation {
+        animation_frames = animation::decode_frames(source, probe, interrupt, budget)?;
+        if animation_frames.is_empty() {
+            return Err(JobError::Conversion(
+                "保存できるフレームがありません".to_string(),
+            ));
+        }
     }
     let animated = animation_frames.len() > 1;
 
@@ -453,6 +468,7 @@ pub fn convert(
             output_icc,
             config,
             destination,
+            output_file,
             &warnings,
         )
     } else if let Some(first) = animation_frames.into_iter().next() {
@@ -480,10 +496,13 @@ pub fn convert(
             output_icc,
             config,
             destination,
+            output_file,
             &warnings,
         )
     } else {
-        let single = match decoded {
+        let single = match decoded.ok_or_else(|| {
+            JobError::Conversion("保存できるフレームがありません".to_string())
+        })? {
             Decoded::Pixels(pixels, mode) => {
                 let frame = color::apply_orientation(pixels, prepared.orientation);
                 let (frame, frame_icc) = color::normalize_color(frame, mode, probe.icc.as_deref())
@@ -516,6 +535,7 @@ pub fn convert(
             output_icc,
             config,
             destination,
+            output_file,
             &warnings,
         )
     }
@@ -542,6 +562,7 @@ fn skip_stealth_scan(probe: &Probe, config: &Config, warnings: &mut Vec<String>)
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     data: Vec<u8>,
     dimensions: (u32, u32),
@@ -549,6 +570,7 @@ fn finish(
     output_icc: Option<Vec<u8>>,
     config: &Config,
     destination: &Path,
+    output_file: &mut File,
     extra_warnings: &[String],
 ) -> Result<Vec<String>, JobError> {
     let mut warnings = extra_warnings.to_vec();
@@ -569,7 +591,10 @@ fn finish(
                 .map_err(JobError::Conversion)?;
         }
     }
-    std::fs::write(destination, &output).map_err(|err| JobError::from_io(&err, destination))?;
+    use std::io::Write;
+    output_file
+        .write_all(&output)
+        .map_err(|err| JobError::from_io(&err, destination))?;
     if config.preserve_metadata {
         let read =
             std::fs::read(destination).map_err(|err| JobError::from_io(&err, destination))?;

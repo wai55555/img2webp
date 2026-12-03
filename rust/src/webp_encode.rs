@@ -26,6 +26,13 @@ pub fn ffi_active() -> bool {
     FFI_ACTIVE.with(|flag| flag.get())
 }
 
+/// Marks the calling thread as inside a libwebp call. Only the fault-injection
+/// tests use this; the real flag is set by `FfiCall`.
+#[doc(hidden)]
+pub fn mark_ffi_active_for_test() {
+    set_ffi_active(true);
+}
+
 fn set_ffi_active(value: bool) {
     FFI_ACTIVE.with(|flag| flag.set(value));
 }
@@ -410,6 +417,12 @@ fn parse_chunks(data: &[u8]) -> Result<Vec<Chunk>, String> {
         });
         position = end + (size & 1);
     }
+    if position != data.len() {
+        // Trailing bytes that are too short for a chunk header (or a missing
+        // pad byte) would be dropped by a re-serialisation, so treat the
+        // container as damaged instead of losing them silently.
+        return Err("WebP チャンクが破損しています".to_string());
+    }
     Ok(chunks)
 }
 
@@ -546,6 +559,19 @@ pub fn read_metadata(data: &[u8]) -> Result<WebpMetadata, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_bytes_are_not_dropped_silently() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RIFF");
+        data.extend_from_slice(&9u32.to_le_bytes());
+        data.extend_from_slice(b"WEBP");
+        data.extend_from_slice(b"VP8 ");
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert!(parse_chunks(&data).is_ok());
+        data.push(0xff); // stray byte without a chunk header
+        assert!(parse_chunks(&data).is_err());
+    }
 
     #[test]
     fn libwebp_version_is_available() {

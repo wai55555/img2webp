@@ -54,6 +54,78 @@ pub fn png_16bit_pixels(path: &Path, header_only: bool, interrupt: &Interrupt) -
     decode(path, rows, header_only, interrupt)
 }
 
+/// Streams the IDAT payload to the inflater chunk by chunk.
+///
+/// Only the bytes the inflater asks for are read, so a negative Stealth scan
+/// (or one that stops after a few rows) never loads the whole compressed
+/// stream, even for a huge 16-bit PNG (design spec §3.2/§4.2).
+struct IdatReader<'a, R: Read + Seek> {
+    stream: &'a mut R,
+    remaining: usize,
+    finished: bool,
+    saw_idat: bool,
+}
+
+impl<R: Read + Seek> IdatReader<'_, R> {
+    fn skip(&mut self, count: usize) -> std::io::Result<()> {
+        self.stream
+            .seek(SeekFrom::Current(count as i64))
+            .map(|_| ())
+    }
+}
+
+impl<R: Read + Seek> Read for IdatReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.remaining > 0 {
+                let take = buf.len().min(self.remaining);
+                let read = self.stream.read(&mut buf[..take])?;
+                if read == 0 {
+                    self.finished = true;
+                    return Ok(0);
+                }
+                self.remaining -= read;
+                if self.remaining == 0 {
+                    self.skip(4)?; // CRC
+                }
+                return Ok(read);
+            }
+            if self.finished {
+                return Ok(0);
+            }
+            let mut header = [0u8; 8];
+            if self.stream.read_exact(&mut header).is_err() {
+                self.finished = true;
+                return Ok(0);
+            }
+            let length = be_u32(&header[..4]) as usize;
+            match &header[4..8] {
+                b"IDAT" => {
+                    if length > MAX_PNG_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "IDAT が大きすぎます",
+                        ));
+                    }
+                    self.saw_idat = true;
+                    self.remaining = length;
+                    if length == 0 {
+                        self.skip(4)?;
+                    }
+                }
+                b"IEND" => {
+                    self.finished = true;
+                    return Ok(0);
+                }
+                _ => self.skip(length + 4)?,
+            }
+        }
+    }
+}
+
 fn decode(
     path: &Path,
     row_limit: usize,
@@ -101,60 +173,18 @@ fn decode(
     let rows = row_limit.clamp(1, height);
     let needed = (stride + 1).checked_mul(rows)?;
 
-    // Collect the IDAT stream (cumulative size limited like the Python code).
-    let mut idat: Vec<u8> = Vec::new();
-    let mut saw_idat = false;
-    let mut ended_idat = false;
-    loop {
-        if interrupt.requested() {
-            return None;
-        }
-        let mut chunk_header = [0u8; 8];
-        if stream.read_exact(&mut chunk_header).is_err() {
-            return None;
-        }
-        let length = be_u32(&chunk_header[..4]) as usize;
-        let kind = &chunk_header[4..8];
-        if kind == b"IDAT" {
-            if ended_idat || idat.len() + length > MAX_PNG_BYTES {
-                return None;
-            }
-            saw_idat = true;
-            let mut remaining = length;
-            let mut block = vec![0u8; 64 * 1024];
-            while remaining > 0 {
-                let take = remaining.min(block.len());
-                if stream.read_exact(&mut block[..take]).is_err() {
-                    return None;
-                }
-                idat.extend_from_slice(&block[..take]);
-                remaining -= take;
-            }
-        } else {
-            if saw_idat {
-                ended_idat = true;
-            }
-            if stream.seek(SeekFrom::Current(length as i64)).is_err() {
-                return None;
-            }
-        }
-        if stream.read_exact(&mut [0u8; 4]).is_err() {
-            return None;
-        }
-        if kind == b"IEND" {
-            break;
-        }
-    }
-    if !saw_idat {
-        return None;
-    }
-
-    // Inflate only as far as the requested rows (the negative Stealth case stops
-    // here instead of inflating the whole image).
+    // Inflate only as far as the requested rows; the compressed stream is read
+    // through `IdatReader`, so the whole IDAT is never buffered.
     let mut decoded: Vec<u8> = Vec::with_capacity(needed + 1);
+    let mut idat = IdatReader {
+        stream: &mut stream,
+        remaining: 0,
+        finished: false,
+        saw_idat: false,
+    };
     {
         use flate2::read::ZlibDecoder;
-        let mut decoder = ZlibDecoder::new(&idat[..]);
+        let mut decoder = ZlibDecoder::new(&mut idat);
         let mut buffer = vec![0u8; 64 * 1024];
         while decoded.len() < needed {
             if interrupt.requested() {
@@ -172,7 +202,7 @@ fn decode(
             }
         }
     }
-    if decoded.len() < needed {
+    if !idat.saw_idat || decoded.len() < needed {
         return None;
     }
     decoded.truncate(needed);
@@ -233,4 +263,37 @@ fn decode(
         channels,
         rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idat_reader_streams_without_buffering_the_whole_chunk() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1_000_000u32.to_be_bytes());
+        data.extend_from_slice(b"IDAT");
+        data.extend(std::iter::repeat(7u8).take(1_000_000));
+        data.extend_from_slice(&[0u8; 4]); // CRC
+        let mut cursor = std::io::Cursor::new(data);
+        let mut reader = IdatReader {
+            stream: &mut cursor,
+            remaining: 0,
+            finished: false,
+            saw_idat: false,
+        };
+        let mut buffer = [0u8; 16];
+        assert_eq!(reader.read(&mut buffer).unwrap(), 16);
+        assert_eq!(&buffer, &[7u8; 16]);
+        assert!(
+            reader.remaining > 900_000,
+            "the rest of the chunk must stay unread"
+        );
+        assert!(
+            cursor.position() < 100,
+            "the reader must not consume the whole chunk: {}",
+            cursor.position()
+        );
+    }
 }

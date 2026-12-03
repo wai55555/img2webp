@@ -109,11 +109,23 @@ fn record_text(entries: &mut Vec<(String, String)>, key: String, value: String) 
     }
 }
 
+/// Largest metadata chunk payload that is read into memory. The declared
+/// length comes from the file, so it is never trusted for an allocation
+/// (mirrors the JPEG header cap).
+const MAX_CHUNK_PAYLOAD: u64 = 8 * 1024 * 1024;
+
+/// Largest inflated text/profile size. A tiny compressed payload can inflate to
+/// gigabytes, which must not end the whole process.
+const MAX_INFLATE_BYTES: u64 = 32 * 1024 * 1024;
+
 fn inflate(bytes: &[u8]) -> Option<Vec<u8>> {
     use flate2::read::ZlibDecoder;
     let mut out = Vec::new();
-    let mut decoder = ZlibDecoder::new(bytes);
+    let mut decoder = ZlibDecoder::new(bytes).take(MAX_INFLATE_BYTES + 1);
     decoder.read_to_end(&mut out).ok()?;
+    if out.len() as u64 > MAX_INFLATE_BYTES {
+        return None;
+    }
     Some(out)
 }
 
@@ -160,8 +172,14 @@ fn probe_png<R: Read + Seek>(reader: &mut R) -> std::io::Result<Probe> {
         let kind: [u8; 4] = [header[4], header[5], header[6], header[7]];
         match &kind[..] {
             b"IHDR" => {
-                let mut payload = vec![0u8; length as usize];
+                // Read only the fixed header; a larger declared length is
+                // skipped, not allocated.
+                let keep = length.min(13);
+                let mut payload = vec![0u8; keep as usize];
                 reader.read_exact(&mut payload)?;
+                if length > keep {
+                    reader.seek(SeekFrom::Current((length - keep) as i64))?;
+                }
                 reader.seek(SeekFrom::Current(4))?;
                 if payload.len() >= 13 {
                     probe.width = be_u32(&payload[0..4]);
@@ -218,6 +236,11 @@ fn probe_png<R: Read + Seek>(reader: &mut R) -> std::io::Result<Probe> {
             }
             b"IEND" => break,
             b"tEXt" | b"zTXt" | b"iTXt" | b"eXIf" | b"iCCP" => {
+                if length > MAX_CHUNK_PAYLOAD {
+                    // Do not allocate a size the file merely declares.
+                    reader.seek(SeekFrom::Current(length as i64 + 4))?;
+                    continue;
+                }
                 let mut payload = vec![0u8; length as usize];
                 reader.read_exact(&mut payload)?;
                 reader.seek(SeekFrom::Current(4))?;
@@ -622,5 +645,71 @@ mod tests {
     fn unknown_format_is_reported() {
         let probe = probe(&fixture("broken.png")).unwrap();
         assert_eq!(probe.format, Format::Unknown);
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "img2webp-probe-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("image.png")
+    }
+
+    fn base_png() -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&[0u8; 4]); // CRC is not checked by the probe
+        out
+    }
+
+    #[test]
+    fn oversized_chunk_length_is_not_allocated() {
+        let path = temp_path("huge-length");
+        let mut data = base_png();
+        // A tEXt chunk that claims ~4 GiB but only carries four bytes.
+        data.extend_from_slice(&0xffff_fff0u32.to_be_bytes());
+        data.extend_from_slice(b"tEXt");
+        data.extend_from_slice(b"a\0b\0");
+        std::fs::write(&path, &data).unwrap();
+        let probe = probe(&path).unwrap();
+        assert!(probe.text.is_empty(), "the chunk must be skipped");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn inflated_text_size_is_capped() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let path = temp_path("inflate-bomb");
+        let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let block = vec![b'a'; 1024 * 1024];
+        for _ in 0..(MAX_INFLATE_BYTES / (1024 * 1024) + 8) {
+            encoder.write_all(&block).unwrap();
+        }
+        let compressed = encoder.finish().unwrap();
+        let mut payload = b"k\0\0".to_vec();
+        payload.extend_from_slice(&compressed);
+        let mut data = base_png();
+        data.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        data.extend_from_slice(b"zTXt");
+        data.extend_from_slice(&payload);
+        data.extend_from_slice(&[0u8; 4]);
+        data.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D']);
+        data.extend_from_slice(&[0u8; 4]);
+        std::fs::write(&path, &data).unwrap();
+        let probe = probe(&path).unwrap();
+        assert!(
+            probe.text.is_empty(),
+            "an inflation bomb must be dropped, not recorded"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

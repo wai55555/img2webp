@@ -34,7 +34,7 @@ pub fn decode_frames(
                 }
                 let frame = frame.map_err(|err| JobError::from_image(&err, path))?;
                 let buffer = frame.into_buffer();
-                check_frame_budget(budget, out.len(), &buffer)?;
+                check_frame_budget(budget, probe.frames, out.len(), &buffer)?;
                 out.push(Pixels::Rgba(buffer));
             }
             out
@@ -52,7 +52,7 @@ pub fn decode_frames(
                 }
                 let frame = frame.map_err(|err| JobError::from_image(&err, path))?;
                 let buffer = frame.into_buffer();
-                check_frame_budget(budget, out.len(), &buffer)?;
+                check_frame_budget(budget, probe.frames, out.len(), &buffer)?;
                 out.push(Pixels::Rgba(buffer));
             }
             out
@@ -63,27 +63,35 @@ pub fn decode_frames(
 }
 
 /// Guards the provisional memory estimate: a frame is rejected before it is
-/// kept when the accumulated retained pixels exceed the granted budget
+/// kept when the accumulated retained pixels exceed what the header promised
 /// (design spec §3.4 "保険" check).
+///
+/// The comparison is against the estimate's own premise (declared frame count ×
+/// frame size), not against the granted amount including the safety factor:
+/// otherwise an animation with 1.5× the declared frames would still slip
+/// through silently.
 pub(crate) fn check_frame_budget(
     budget: Option<u64>,
+    declared_frames: u32,
     frame_index: usize,
     buffer: &image::RgbaImage,
 ) -> Result<(), JobError> {
-    let Some(budget) = budget else {
+    if budget.is_none() {
         return Ok(());
-    };
-    let retained = (frame_index as u64 + 1)
-        .saturating_mul(buffer.width() as u64)
+    }
+    let frame_bytes = (buffer.width() as u64)
         .saturating_mul(buffer.height() as u64)
         .saturating_mul(4);
-    if retained > budget {
+    let premise = declared_frames.max(1) as u64 * frame_bytes;
+    let retained = (frame_index as u64 + 1).saturating_mul(frame_bytes);
+    if retained > premise {
         return Err(JobError::Memory(format!(
-            "フレーム {frame_index} の保持量が予算の見積もり {budget} バイトを超えました"
+            "フレーム {frame_index} の保持量 {retained} バイトが見積もりの前提 {premise} バイトを超えました"
         )));
     }
     Ok(())
 }
+
 
 /// Python's `round()` (round half to even) on a millisecond duration.
 pub fn python_round(value: f64) -> i64 {
@@ -106,11 +114,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_budget_guard_rejects_undersized_estimates() {
+    fn frame_budget_guard_rejects_more_frames_than_declared() {
         let buffer = image::RgbaImage::new(100, 100); // 40,000 bytes per frame
-        assert!(check_frame_budget(None, 0, &buffer).is_ok());
-        assert!(check_frame_budget(Some(80_000), 1, &buffer).is_ok());
-        let error = check_frame_budget(Some(80_000), 2, &buffer).unwrap_err();
+        assert!(check_frame_budget(None, 1, 5, &buffer).is_ok());
+        assert!(check_frame_budget(Some(1), 2, 1, &buffer).is_ok());
+        // Two declared frames: the third frame exceeds the premise by 1.5x.
+        let error = check_frame_budget(Some(10_000_000), 2, 2, &buffer).unwrap_err();
+        assert!(matches!(error, crate::report::JobError::Memory(_)));
+        // A single declared frame is exceeded by the second frame.
+        let error = check_frame_budget(Some(10_000_000), 1, 1, &buffer).unwrap_err();
         assert!(matches!(error, crate::report::JobError::Memory(_)));
     }
 

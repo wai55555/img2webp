@@ -255,7 +255,14 @@ pub fn atomic_move_no_overwrite(temporary: &Path, destination: &Path) -> io::Res
     #[cfg(unix)]
     {
         std::fs::hard_link(temporary, destination)?;
-        std::fs::remove_file(temporary)?;
+        if let Err(error) = std::fs::remove_file(temporary) {
+            // The link is already in place, so the destination exists. Leaving
+            // it without a record would make a later run treat it as a reuse;
+            // undo the half-commit instead of reporting a failure with the
+            // output left behind.
+            let _ = std::fs::remove_file(destination);
+            return Err(error);
+        }
         Ok(())
     }
 }
@@ -349,6 +356,13 @@ fn walk_cleanup(
         if !is_temp_name(&name) {
             continue;
         }
+        // Only regular files and symbolic links are cleanup targets
+        // (design spec §3.8): a FIFO, socket or device node that happens to
+        // have the temporary-file shape is left alone.
+        let file_type = metadata.file_type();
+        if !file_type.is_file() && !file_type.is_symlink() {
+            continue;
+        }
         if options.reserved.contains(&paths::casefold(&name)) {
             continue;
         }
@@ -385,6 +399,40 @@ mod tests {
         assert!(!is_temp_name(".img2webp-dev.sqlite3"));
         assert!(!is_temp_name(".img2webp-dev-output"));
         assert!(!is_temp_name("other.webp"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cleanup_skips_special_files_with_a_temporary_name() {
+        let dir = std::env::temp_dir().join(format!("img2webp-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join(".img2webp-abcdefgh.webp");
+        let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        let created = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        if created != 0 {
+            eprintln!("SKIP cleanup_skips_special_files_with_a_temporary_name: mkfifo failed");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let tracked = HashSet::new();
+        let reserved = HashSet::new();
+        let interrupt = Interrupt::new();
+        let removed = cleanup_temporary_files(
+            &dir,
+            &CleanupOptions {
+                min_age: Duration::from_secs(0),
+                age_multiplier: 1,
+                previous_clean: false,
+                now: SystemTime::now() + Duration::from_secs(3600),
+                tracked: &tracked,
+                reserved: &reserved,
+                interrupt: &interrupt,
+            },
+        );
+        assert!(removed.is_empty(), "a FIFO must not be removed");
+        assert!(fifo.exists(), "a FIFO must not be removed");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

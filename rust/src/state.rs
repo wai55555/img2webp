@@ -454,10 +454,90 @@ mod tests {
     fn copy_signature_matches_python_bytes() {
         let (config, _dir) = fixture_config();
         let job = job(&config, "photo.jpg", Action::Copy);
-        assert_eq!(
-            settings_signature(&job, &config),
-            "{\"action\":\"copy\",\"pipeline\":2,\"platform\":\"nt\",\"timestamps\":true}"
+        let expected = format!(
+            "{{\"action\":\"copy\",\"pipeline\":2,\"platform\":\"{}\",\"timestamps\":true}}",
+            if cfg!(windows) { "nt" } else { "posix" },
         );
+        assert_eq!(settings_signature(&job, &config), expected);
+    }
+
+    #[test]
+    fn dependency_identity_lists_every_resolved_version() {
+        // Every resolved copy of a tracked crate has to reach the signature:
+        // bumping a second copy (e.g. the `flate2` build of `miniz_oxide`) must
+        // force a rebuild of the converted files.
+        const TRACKED: &[&str] = &[
+            "image",
+            "png",
+            "gif",
+            "zune-jpeg",
+            "zune-core",
+            "image-webp",
+            "jpeg-decoder",
+            "libwebp-sys",
+            "rusqlite",
+            "lcms2",
+            "lcms2-sys",
+            "flate2",
+            "miniz_oxide",
+        ];
+        let lock = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock"),
+        )
+        .unwrap();
+        let identity = env!("IMG2WEBP_DEP_VERSIONS");
+        let mut name: Option<String> = None;
+        let mut version: Option<String> = None;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut flush = |name: &mut Option<String>, version: &mut Option<String>| {
+            if let (Some(name), Some(version)) = (name.take(), version.take()) {
+                pairs.push((name, version));
+            }
+        };
+        for line in lock.lines() {
+            let line = line.trim();
+            if line == "[[package]]" || line.starts_with('[') {
+                flush(&mut name, &mut version);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("name = ") {
+                name = Some(rest.trim().trim_matches('"').to_string());
+            } else if let Some(rest) = line.strip_prefix("version = ") {
+                version = Some(rest.trim().trim_matches('"').to_string());
+            }
+        }
+        flush(&mut name, &mut version);
+        let mut checked = 0;
+        for tracked in TRACKED {
+            let versions: Vec<&str> = pairs
+                .iter()
+                .filter(|(name, _)| name == tracked)
+                .map(|(_, version)| version.as_str())
+                .collect();
+            let entry = identity
+                .split(';')
+                .find(|entry| entry.starts_with(&format!("{tracked}=")))
+                .unwrap_or_else(|| panic!("no identity entry for {tracked}: {identity}"));
+            let listed: Vec<&str> = entry
+                .split_once('=')
+                .map(|(_, value)| value.split('+').collect())
+                .unwrap_or_default();
+            for version in versions {
+                assert!(
+                    listed.contains(&version),
+                    "signature identity is missing {tracked}={version}: {identity}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= TRACKED.len(), "too few packages checked: {checked}");
+        // The duplicate copy that motivated this test is really in the lock.
+        let miniz: Vec<&str> = pairs
+            .iter()
+            .filter(|(name, _)| name == "miniz_oxide")
+            .map(|(_, version)| version.as_str())
+            .collect();
+        assert!(miniz.len() >= 2, "expected two miniz_oxide versions: {miniz:?}");
     }
 
     #[test]

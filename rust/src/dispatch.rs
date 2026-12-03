@@ -43,6 +43,12 @@ pub struct Faults {
     pub duplicate_finished_for: Option<usize>,
     /// Panic in the stage-2 worker of this job (pure Rust panic).
     pub panic_stage2_for: Option<usize>,
+    /// Block the stage-2 worker of this job forever (simulates a decoder or
+    /// FFI call that never returns).
+    pub hang_stage2_for: Option<usize>,
+    /// Panic while the worker is marked as inside a libwebp call (simulates an
+    /// FFI panic).
+    pub panic_in_ffi_for: Option<usize>,
     /// Panic inside the dispatcher after this many completed jobs.
     pub panic_dispatcher_after: Option<usize>,
 }
@@ -200,6 +206,21 @@ impl Pool {
             let _ = handle.join();
         }
     }
+
+    /// Stops handing out tasks without waiting for the workers.
+    ///
+    /// Used on the paths that must terminate even when a worker is stuck in a
+    /// decoder or an FFI call: the stagnation cut-off exists precisely so that
+    /// one stuck job cannot keep the process alive, so joining there would
+    /// defeat its purpose. The process exits immediately after, which ends the
+    /// worker threads.
+    fn abandon(self) {
+        let (lock, condvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.stopping = true;
+            condvar.notify_all();
+        }
+    }
 }
 
 enum Message {
@@ -248,6 +269,44 @@ struct Waiting {
     id: usize,
     estimate: u64,
     probe: probe::Probe,
+}
+
+/// Drops the budget queue on an interrupt.
+///
+/// A queued job never sends a notification, so its outstanding count has to be
+/// released here; otherwise the loop can never reach `outstanding == 0` and the
+/// process spins forever at 50ms per poll.
+fn clear_waiting(
+    waiting: &mut VecDeque<Waiting>,
+    outstanding: &mut usize,
+    waiting_since: &mut Option<Instant>,
+    waiting_front: &mut Option<usize>,
+) {
+    *outstanding = outstanding.saturating_sub(waiting.len());
+    waiting.clear();
+    *waiting_since = None;
+    *waiting_front = None;
+}
+
+/// Restarts the stagnation clock whenever the head of the budget queue moves
+/// (design spec §3.4: the cut-off is for a head that makes no progress).
+fn refresh_waiting(
+    waiting: &VecDeque<Waiting>,
+    waiting_since: &mut Option<Instant>,
+    waiting_front: &mut Option<usize>,
+) {
+    match waiting.front().map(|item| item.id) {
+        Some(id) => {
+            if *waiting_front != Some(id) {
+                *waiting_front = Some(id);
+                *waiting_since = Some(Instant::now());
+            }
+        }
+        None => {
+            *waiting_front = None;
+            *waiting_since = None;
+        }
+    }
 }
 
 pub fn run(options: Options) -> i32 {
@@ -346,6 +405,15 @@ fn is_tracked_unchanged(db: &StateDb, job: &Job, config: &Config) -> bool {
     let Ok(source_metadata) = fs::metadata(&job.source) else {
         return false;
     };
+    // A time that cannot be read must not be recorded as the epoch and match
+    // later: such a job is converted again (design spec §3.8).
+    if fs_util::mtime_ns(&source_metadata).is_none()
+        || fs_util::ctime_ns(&source_metadata).is_none()
+        || fs_util::mtime_ns(&output_metadata).is_none()
+        || fs_util::ctime_ns(&output_metadata).is_none()
+    {
+        return false;
+    }
     let expected = record_values(
         job,
         config,
@@ -405,6 +473,15 @@ fn spawn_stage2(
                 if faults.as_ref().and_then(|faults| faults.panic_stage2_for) == Some(id) {
                     panic!("injected stage-2 panic");
                 }
+                if faults.as_ref().and_then(|faults| faults.hang_stage2_for) == Some(id) {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                if faults.as_ref().and_then(|faults| faults.panic_in_ffi_for) == Some(id) {
+                    webp_encode::mark_ffi_active_for_test();
+                    panic!("injected FFI panic");
+                }
                 let reprobe = probe::probe(&job.source)
                     .map_err(|error| JobError::from_io(&error, &job.source))?;
                 if !reprobe.signature_matches(&expected) {
@@ -413,10 +490,13 @@ fn spawn_stage2(
                     ));
                 }
                 let hook = commit_hook.as_deref();
+                // Convert with the re-probed header values: a metadata change
+                // between the two stages is then reflected in the output
+                // instead of pairing new pixels with old metadata.
                 job::run_job(
                     &job,
                     &config,
-                    Some(&expected),
+                    Some(&reprobe),
                     &record_stat,
                     &interrupt,
                     hook,
@@ -586,6 +666,7 @@ fn run_inner(options: Options) -> i32 {
     let mut outstanding: usize = 0usize;
     let mut next_index = 0usize;
     let mut waiting_since: Option<Instant> = None;
+    let mut waiting_front: Option<usize> = None;
     let mut interrupted = false;
     let mut db_failure: Option<String> = None;
     let mut fatal = false;
@@ -600,10 +681,21 @@ fn run_inner(options: Options) -> i32 {
     };
 
     loop {
+        if options.interrupt.is_second() {
+            // The second interrupt skips the final commit and must not wait for
+            // the workers either (design spec §3.6, intentional change 10).
+            reporter.err("中断しました。記録済みのファイルは次回再利用されます。");
+            pool.abandon();
+            return 130;
+        }
         if !interrupted && options.interrupt.requested() {
             interrupted = true;
-            waiting.clear();
-            waiting_since = None;
+            clear_waiting(
+                &mut waiting,
+                &mut outstanding,
+                &mut waiting_since,
+                &mut waiting_front,
+            );
         }
         if !interrupted && db_failure.is_none() && !fatal {
             while next_index < plan.jobs.len() && outstanding < window {
@@ -612,6 +704,7 @@ fn run_inner(options: Options) -> i32 {
                 next_index += 1;
                 notify(&hook, "dequeue");
                 if config.reuse_unchanged && is_tracked_unchanged(&db, &job, &config) {
+                    notify(&hook, &format!("reuse:{}", job.relative_source_display()));
                     counts.skipped += 1;
                     reporter.out(&format!(
                         "SKIP {}: 前回成功時の記録と一致",
@@ -684,6 +777,27 @@ fn run_inner(options: Options) -> i32 {
                 let sender = sender.clone();
                 match job.action {
                     Action::Copy => {
+                        // Copy jobs do not consume budget, but they take a
+                        // zero-cost grant so that a lost completion
+                        // notification is reclaimed by the same reconcile pass
+                        // as conversion jobs (design spec §3.4).
+                        let generation = match budget.grant(0) {
+                            Grant::Granted(generation) => generation,
+                            // A zero-byte estimate can never wait or be too
+                            // large.
+                            Grant::Wait | Grant::TooLarge => {
+                                outstanding = outstanding.saturating_sub(1);
+                                counts.failed += 1;
+                                reporter.error(
+                                    &job.relative_source_display(),
+                                    &JobError::Memory(
+                                        "コピージョブの予算割当に失敗しました".to_string(),
+                                    ),
+                                );
+                                continue;
+                            }
+                        };
+                        granted.insert(id, (generation, Instant::now()));
                         spawned.insert(id);
                         let config = config.clone();
                         let interrupt = options.interrupt.clone();
@@ -703,8 +817,11 @@ fn run_inner(options: Options) -> i32 {
                                 }));
                                 match result {
                                     Ok(result) => {
-                                        let _ =
-                                            sender.send(Message::Finished(id, 0, Box::new(result)));
+                                        let _ = sender.send(Message::Finished(
+                                            id,
+                                            generation,
+                                            Box::new(result),
+                                        ));
                                     }
                                     Err(payload) => {
                                         if webp_encode::ffi_active() {
@@ -713,7 +830,7 @@ fn run_inner(options: Options) -> i32 {
                                         } else {
                                             let _ = sender.send(Message::Finished(
                                                 id,
-                                                0,
+                                                generation,
                                                 Box::new(Err(JobError::Panic(panic_message(
                                                     payload,
                                                 )))),
@@ -822,6 +939,7 @@ fn run_inner(options: Options) -> i32 {
                         if waiting.is_empty() {
                             match budget.grant(estimate) {
                                 Grant::Granted(generation) => {
+                                    notify(&hook, &format!("budget-grant:{id}"));
                                     granted.insert(id, (generation, Instant::now()));
                                     let record_stat =
                                         record_stats.get(&id).copied().unwrap_or(RecordStat {
@@ -847,12 +965,13 @@ fn run_inner(options: Options) -> i32 {
                                     spawned.insert(id);
                                 }
                                 Grant::Wait => {
+                                    notify(&hook, &format!("budget-wait:{id}"));
+                                    waiting_since = Some(Instant::now());
                                     waiting.push_back(Waiting {
                                         id,
                                         estimate,
                                         probe,
                                     });
-                                    waiting_since = Some(Instant::now());
                                 }
                                 Grant::TooLarge => {
                                     counts.failed += 1;
@@ -866,6 +985,7 @@ fn run_inner(options: Options) -> i32 {
                                 }
                             }
                         } else {
+                            notify(&hook, &format!("budget-wait:{id}"));
                             waiting.push_back(Waiting {
                                 id,
                                 estimate,
@@ -964,8 +1084,14 @@ fn run_inner(options: Options) -> i32 {
                             }
                         }
                         Err(error) => {
-                            counts.failed += 1;
-                            reporter.error(&job.relative_source_display(), &error);
+                            // A failure that arrives after the interrupt is the
+                            // interrupted job itself, not a job failure
+                            // (design spec §3.6: interrupted jobs are left for
+                            // the next run).
+                            if !interrupted {
+                                counts.failed += 1;
+                                reporter.error(&job.relative_source_display(), &error);
+                            }
                         }
                     }
                     if let Some(limit) = options
@@ -981,16 +1107,24 @@ fn run_inner(options: Options) -> i32 {
                         if finished_jobs >= limit && !interrupted {
                             options.interrupt.request();
                             interrupted = true;
-                            waiting.clear();
-                            waiting_since = None;
+                            clear_waiting(
+                                &mut waiting,
+                                &mut outstanding,
+                                &mut waiting_since,
+                                &mut waiting_front,
+                            );
                         }
                     }
                     if let Some(limit) = options.second_interrupt_after {
                         if finished_jobs >= limit {
                             options.interrupt.request();
                             interrupted = true;
-                            waiting.clear();
-                            waiting_since = None;
+                            clear_waiting(
+                                &mut waiting,
+                                &mut outstanding,
+                                &mut waiting_since,
+                                &mut waiting_front,
+                            );
                         }
                     }
                 }
@@ -1011,6 +1145,7 @@ fn run_inner(options: Options) -> i32 {
             match budget.grant(estimate) {
                 Grant::Granted(generation) => {
                     let waiting_job = waiting.pop_front().unwrap();
+                    notify(&hook, &format!("budget-grant:{}", waiting_job.id));
                     granted.insert(waiting_job.id, (generation, Instant::now()));
                     let record_stat =
                         record_stats
@@ -1044,6 +1179,7 @@ fn run_inner(options: Options) -> i32 {
                 Grant::Wait => break,
                 Grant::TooLarge => {
                     let waiting_job = waiting.pop_front().unwrap();
+                    notify(&hook, &format!("budget-grant:{}", waiting_job.id));
                     counts.failed += 1;
                     reporter.error(
                         &plan.jobs[waiting_job.id].relative_source_display(),
@@ -1057,13 +1193,15 @@ fn run_inner(options: Options) -> i32 {
             }
         }
 
+        refresh_waiting(&waiting, &mut waiting_since, &mut waiting_front);
         if let Some(since) = waiting_since {
             if since.elapsed() > stagnation_timeout {
                 reporter.err(&format!(
                     "待ち行列が {:.0} 秒間停滞したため終了します",
                     stagnation_timeout.as_secs_f64()
                 ));
-                pool.shutdown();
+                // A stuck worker must not keep the process alive.
+                pool.abandon();
                 let _ = db.commit();
                 return 2;
             }
@@ -1071,7 +1209,7 @@ fn run_inner(options: Options) -> i32 {
     }
 
     if fatal {
-        pool.shutdown();
+        pool.abandon();
         return 2;
     }
 

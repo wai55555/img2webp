@@ -51,24 +51,30 @@ pub fn run_job(
         &suffix,
     )
     .map_err(|err| JobError::from_io(&err, destination))?;
-    drop(file);
+    // The handle stays open: writing through it instead of reopening the path
+    // keeps another process from swapping the temporary file for a link
+    // between creation and writing.
+    let mut temporary_file = file;
 
     let result = (|| -> Result<Vec<String>, JobError> {
         let warnings = match job.action {
             Action::Copy => {
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&temporary)
-                    .map_err(|err| JobError::from_io(&err, &temporary))?;
-                fs_util::copy_contents(&job.source, &mut file, interrupt)
+                fs_util::copy_contents(&job.source, &mut temporary_file, interrupt)
                     .map_err(|err| JobError::from_io(&err, &job.source))?;
                 Vec::new()
             }
             Action::Convert => {
                 let probe = probe
                     .ok_or_else(|| JobError::Conversion("ヘッダ情報がありません".to_string()))?;
-                convert::convert(&job.source, &temporary, config, probe, interrupt, budget)?
+                convert::convert(
+                    &job.source,
+                    &temporary,
+                    &mut temporary_file,
+                    config,
+                    probe,
+                    interrupt,
+                    budget,
+                )?
             }
         };
         if config.preserve_timestamps {
@@ -87,6 +93,8 @@ pub fn run_job(
         }
         Ok(warnings)
     })();
+    // Close the handle before the timestamps and the atomic commit.
+    drop(temporary_file);
 
     let warnings = match result {
         Ok(warnings) => warnings,

@@ -18,6 +18,10 @@ const MAX_SIDE: u32 = 16384;
 /// has a payload, so the rest of the image does not have to be decoded.
 const SIGNATURE_BITS: usize = 120;
 
+/// Bits of the payload header: the 15-byte signature plus the 4-byte bit
+/// length. The length is validated from this prefix, before the full decode.
+const HEADER_BITS: usize = 152;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Alpha,
@@ -206,18 +210,19 @@ fn stealth_text_16(path: &Path, probe: &Probe, interrupt: &Interrupt) -> String 
     for mode in &modes {
         let slots = mode.slots.len();
         let capacity = width.saturating_mul(height).saturating_mul(slots);
-        if capacity < 152 {
+        if capacity < HEADER_BITS {
             continue;
         }
-        // Stage 1: only the rows that hold the 15-byte signature header are
-        // decoded. A file without a payload stops here (negative case, design
-        // spec §4.2 `stealth_max_pixels`), instead of inflating the whole IDAT.
-        let signature_rows = SIGNATURE_BITS.div_ceil(slots).clamp(1, height);
+        // Stage 1: only the rows that hold the 19-byte payload header are
+        // decoded. A file without a payload (or with a broken length field)
+        // stops here, so the whole IDAT is not inflated (negative case, design
+        // spec §4.2 `stealth_max_pixels`).
+        let signature_rows = HEADER_BITS.div_ceil(slots).clamp(1, height);
         let Some(prefix) = png_raw::png_16bit_rows(path, signature_rows, interrupt) else {
             return String::new();
         };
         let sampler = RawSampler { raw: &prefix };
-        let Some(head) = read_bits(&sampler, slots, width, height, 0, SIGNATURE_BITS, interrupt)
+        let Some(header) = read_bits(&sampler, slots, width, height, 0, HEADER_BITS, interrupt)
         else {
             continue;
         };
@@ -225,31 +230,31 @@ fn stealth_text_16(path: &Path, probe: &Probe, interrupt: &Interrupt) -> String 
         expected.extend_from_slice(b"info");
         let mut compressed_expected = mode.prefix.to_vec();
         compressed_expected.extend_from_slice(b"comp");
-        let compressed = if head.as_slice() == compressed_expected.as_slice() {
+        let head = &header[..SIGNATURE_BITS / 8];
+        let compressed = if head == compressed_expected.as_slice() {
             true
-        } else if head.as_slice() == expected.as_slice() {
+        } else if head == expected.as_slice() {
             false
         } else {
             continue;
         };
-        // A validated signature triggers the full decode for the length field
-        // and the payload; a failure here ends the scan without trying the next
-        // mode (unlike the 8-bit path).
+        // Validating the length here keeps a corrupt header from triggering the
+        // full decode at all.
+        let length = u32::from_be_bytes([header[15], header[16], header[17], header[18]]) as usize;
+        if length % 8 != 0 || length > MAX_STEALTH_BYTES * 8 || HEADER_BITS + length > capacity {
+            continue;
+        }
+        // A validated signature triggers the full decode for the payload; a
+        // failure here ends the scan without trying the next mode (unlike the
+        // 8-bit path).
         let Some(raw) = png_raw::png_16bit_pixels(path, false, interrupt) else {
             return String::new();
         };
         let full_sampler = RawSampler { raw: &raw };
-        let Some(header) = read_bits(&full_sampler, slots, width, height, 0, 152, interrupt) else {
-            return String::new();
-        };
-        let length = u32::from_be_bytes([header[15], header[16], header[17], header[18]]) as usize;
-        if length % 8 != 0 || length > MAX_STEALTH_BYTES * 8 || 152 + length > capacity {
-            continue;
-        }
         let payload = if length == 0 {
             Vec::new()
         } else {
-            match read_bits(&full_sampler, slots, width, height, 152, length, interrupt) {
+            match read_bits(&full_sampler, slots, width, height, HEADER_BITS, length, interrupt) {
                 Some(bytes) => bytes,
                 None => continue,
             }
@@ -348,24 +353,43 @@ mod tests {
 
     #[test]
     fn sixteen_bit_prefix_matches_the_full_decode() {
-        let path = fixture("stealth-16-6-alpha-gzip-2.png");
+        // The two-stage scan must be equivalent for every colour type, payload
+        // mode, compression and PNG filter type, not just one fixture.
         let interrupt = Interrupt::new();
-        let full = png_raw::png_16bit_pixels(&path, false, &interrupt).unwrap();
-        for rows in [1usize, 40, 120, full.height] {
-            let prefix = png_raw::png_16bit_rows(&path, rows, &interrupt).unwrap();
-            assert_eq!(prefix.rows, rows.min(full.height), "rows={rows}");
-            for y in 0..prefix.rows.min(8) {
-                for x in 0..4.min(prefix.width) {
-                    for channel in 0..prefix.channels {
-                        assert_eq!(
-                            prefix.sample(x, y, channel),
-                            full.sample(x, y, channel),
-                            "x={x} y={y} c={channel} rows={rows}"
+        let mut checked = 0;
+        for color in [2usize, 4, 6] {
+            for mode in ["rgb", "alpha"] {
+                if (color == 4 && mode == "rgb") || (color == 2 && mode == "alpha") {
+                    continue;
+                }
+                for compression in ["info", "gzip", "zlib"] {
+                    for filter_type in 0..5 {
+                        let name = format!(
+                            "stealth-16-{color}-{mode}-{compression}-{filter_type}.png"
                         );
+                        let path = fixture(&name);
+                        let full = png_raw::png_16bit_pixels(&path, false, &interrupt).unwrap();
+                        for rows in [1usize, 20, 120, full.height] {
+                            let prefix = png_raw::png_16bit_rows(&path, rows, &interrupt).unwrap();
+                            assert_eq!(prefix.rows, rows.min(full.height), "{name} rows={rows}");
+                            for y in 0..prefix.rows {
+                                for x in 0..prefix.width {
+                                    for channel in 0..prefix.channels {
+                                        assert_eq!(
+                                            prefix.sample(x, y, channel),
+                                            full.sample(x, y, channel),
+                                            "{name} x={x} y={y} c={channel} rows={rows}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        checked += 1;
                     }
                 }
             }
         }
+        assert!(checked >= 30, "too few fixtures checked: {checked}");
     }
 
     #[test]

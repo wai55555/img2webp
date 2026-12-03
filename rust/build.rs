@@ -62,13 +62,26 @@ fn main() {
     println!("cargo:rustc-env=IMG2WEBP_TARGET_OS={target_os}");
 }
 
+/// Renders the identity string. A crate can appear more than once in the
+/// resolution graph (for example `miniz_oxide` is used by both `png` and
+/// `flate2`), and every resolved version influences the output, so all of them
+/// are embedded as `name=v1+v2`. Keeping only the first one would hide a
+/// version bump of the other copy behind an unchanged signature.
 fn render(map: &[(String, String)]) -> String {
     let mut items = Vec::new();
     for name in TRACKED_CRATES {
-        match map.iter().find(|(key, _)| key == name) {
-            Some((key, version)) => items.push(format!("{key}={version}")),
-            None => items.push(format!("{name}=absent")),
+        let mut versions: Vec<&str> = map
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, version)| version.as_str())
+            .collect();
+        if versions.is_empty() {
+            items.push(format!("{name}=absent"));
+            continue;
         }
+        versions.sort_unstable();
+        versions.dedup();
+        items.push(format!("{name}={}", versions.join("+")));
     }
     items.join(";")
 }
