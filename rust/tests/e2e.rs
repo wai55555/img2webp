@@ -96,10 +96,22 @@ impl Project {
     }
 
     fn run(&self) -> Run {
-        let output: Output = std::process::Command::new(self.root.join("img2webp.exe"))
-            .current_dir(&self.root)
-            .output()
-            .unwrap();
+        let mut attempts = 0;
+        let output: Output = loop {
+            match std::process::Command::new(self.root.join("img2webp.exe"))
+                .current_dir(&self.root)
+                .output()
+            {
+                Ok(output) => break output,
+                // ETXTBSY: on Linux a fork in another test thread can inherit
+                // the write handle of a freshly copied binary for a moment.
+                Err(error) if error.raw_os_error() == Some(26) && attempts < 20 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(error) => panic!("cannot run the binary: {error}"),
+            }
+        };
         Run {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
@@ -354,9 +366,13 @@ fn icc_and_xmp_are_carried_over() {
     let run = project.run();
     assert_eq!(run.code, 0, "{}", log_paths(&project, &run));
     let metadata = webp_metadata(&project.out_dir().join("text.webp"));
-    let source = img2webp::probe::probe(&fixture("text.png")).unwrap();
-    assert_eq!(metadata.icc.as_deref(), source.icc.as_deref());
-    assert_eq!(metadata.xmp.as_deref(), source.xmp.as_deref());
+    // The expected values come from Pillow, not from the Rust probe.
+    let icc = fs::read(fixture("text.png.icc")).unwrap();
+    let xmp = fs::read(fixture("text.png.xmp")).unwrap();
+    assert!(!icc.is_empty(), "the fixture must carry an ICC profile");
+    assert!(!xmp.is_empty(), "the fixture must carry XMP");
+    assert_eq!(metadata.icc.as_deref(), Some(icc.as_slice()));
+    assert_eq!(metadata.xmp.as_deref(), Some(xmp.as_slice()));
 }
 
 #[test]
@@ -398,6 +414,81 @@ fn apng_default_image_is_skipped() {
         animation_frames(&project.out_dir().join("apng-standard.webp")).len(),
         3
     );
+}
+
+/// An APNG whose default image is followed by a single animation frame has to
+/// end up as a still image, not as a one-frame animation.
+#[test]
+fn apng_default_image_with_one_frame_becomes_a_still() {
+    let project = Project::new("apng-default-single");
+    project.copy_fixture("apng-default-single.png");
+    let run = project.run();
+    assert_eq!(run.code, 0, "{}", log_paths(&project, &run));
+    let output = project.out_dir().join("apng-default-single.webp");
+    assert!(output.exists(), "{}", log_paths(&project, &run));
+    assert!(
+        animation_frames(&output).is_empty(),
+        "a single remaining frame must be saved as a still image"
+    );
+    let decoded = image::load_from_memory(&fs::read(&output).unwrap()).unwrap();
+    assert_eq!(decoded.dimensions(), (40, 30));
+}
+
+/// The Stealth text is anchored on the frame the image is opened with, which
+/// for a separate default image is the default image. Both the still and the
+/// animation branch must read it from there.
+#[test]
+fn apng_stealth_is_read_from_the_default_image() {
+    let project = Project::new("apng-stealth");
+    for name in ["apng-default-stealth-single.png", "apng-default-stealth.png"] {
+        project.copy_fixture(name);
+    }
+    let run = project.run();
+    assert_eq!(run.code, 0, "{}", log_paths(&project, &run));
+
+    let still = project.out_dir().join("apng-default-stealth-single.webp");
+    assert_eq!(
+        user_comment(&still).as_deref(),
+        Some("生成情報 default-image"),
+        "the still branch must read the default image"
+    );
+    assert!(animation_frames(&still).is_empty());
+
+    let animation = project.out_dir().join("apng-default-stealth.webp");
+    assert_eq!(
+        user_comment(&animation).as_deref(),
+        Some("生成情報 default-image"),
+        "the animation branch must read the default image"
+    );
+    assert_eq!(animation_frames(&animation).len(), 2);
+}
+
+/// Chunk lengths are declared by the file. A length that the file cannot back
+/// must fail the job, never the process.
+#[test]
+fn crafted_chunk_lengths_fail_the_job_without_crashing() {
+    let project = Project::new("crafted-length");
+    let ihdr = {
+        let mut data = 2u32.to_be_bytes().to_vec();
+        data.extend_from_slice(&2u32.to_be_bytes());
+        data.extend_from_slice(&[8, 2, 0, 0, 0]);
+        data
+    };
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    // A tEXt chunk that claims almost 4 GiB but carries 4 bytes.
+    png.extend_from_slice(&0xffff_fff0u32.to_be_bytes());
+    png.extend_from_slice(b"tEXt");
+    png.extend_from_slice(b"a\0b\0");
+    project.write_input("crafted.png", &png);
+    let run = project.run();
+    assert_eq!(
+        run.code, 1,
+        "the job must fail, not the process: {}",
+        log_paths(&project, &run)
+    );
+    assert!(run.stderr.contains("crafted.png"), "{}", run.stderr);
+    assert!(!project.out_dir().join("crafted.webp").exists());
 }
 
 #[test]
@@ -622,6 +713,37 @@ fn stealth_scan_can_be_disabled_in_the_config() {
     assert_eq!(user_comment(&output), None);
 }
 
+/// With metadata off the hidden text is discarded anyway, so the expensive
+/// 16-bit scan must not run at all (its skip warning is the observable proof).
+#[test]
+fn metadata_off_skips_the_stealth_scan() {
+    let project = Project::new("metadata-off-stealth");
+    project.configure(&[
+        ("metadata", "false"),
+        ("stealth_max_pixels", "1"),
+        ("jpeg", "false"),
+    ]);
+    project.copy_fixture("stealth-16-6-alpha-gzip-2.png");
+    project.copy_fixture("rotated.jpg");
+    let run = project.run();
+    assert_eq!(run.code, 0, "{}", log_paths(&project, &run));
+    assert!(
+        !run.stderr.contains("走査"),
+        "the Stealth scan must not run: {}",
+        run.stderr
+    );
+    assert_eq!(
+        user_comment(&project.out_dir().join("stealth-16-6-alpha-gzip-2.webp")),
+        None
+    );
+    // Orientation is still applied without metadata.
+    let rotated = image::load_from_memory(
+        &fs::read(project.out_dir().join("rotated.webp")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rotated.dimensions(), (3, 2));
+}
+
 /// The `png` crate verifies chunk CRCs, while Pillow's PNG reader does not.
 /// The two implementations must agree, so a bad CRC is repaired and the file is
 /// decoded again with a warning instead of failing the job (decision
@@ -649,11 +771,30 @@ fn jpeg_orientation_and_cmyk() {
         image::load_from_memory(&fs::read(project.out_dir().join("rotated.webp")).unwrap())
             .unwrap();
     assert_eq!(rotated.dimensions(), (3, 2));
+    // rotated.jpg's Exif carries only the orientation tag, so applying it to
+    // the pixels leaves nothing to keep: the output must not carry Exif.
     let metadata = webp_metadata(&project.out_dir().join("rotated.webp"));
-    if let Some(raw) = metadata.exif.as_deref() {
-        let exif = Exif::parse(raw).unwrap();
-        assert_eq!(exif.orientation(), None);
-    }
+    assert!(
+        metadata.exif.is_none(),
+        "an Exif block with only the orientation tag must not survive"
+    );
+
+    // rotated-comment.jpg carries a comment as well, so the Exif block stays
+    // and the orientation tag must be gone from it.
+    project.copy_fixture("rotated-comment.jpg");
+    let run = project.run();
+    assert_eq!(run.code, 0, "{}", log_paths(&project, &run));
+    let output = project.out_dir().join("rotated-comment.webp");
+    let rotated = image::load_from_memory(&fs::read(&output).unwrap()).unwrap();
+    assert_eq!(rotated.dimensions(), (2, 3));
+    let metadata = webp_metadata(&output);
+    let raw = metadata
+        .exif
+        .as_deref()
+        .expect("the comment must keep the Exif block");
+    let exif = Exif::parse(raw).unwrap();
+    assert_eq!(exif.orientation(), None);
+    assert_eq!(user_comment(&output).as_deref(), Some("rotated comment"));
     let cmyk =
         image::load_from_memory(&fs::read(project.out_dir().join("cmyk.webp")).unwrap()).unwrap();
     assert_eq!(cmyk.dimensions(), (4, 4));
@@ -788,18 +929,28 @@ fn stealth_payloads_become_user_comments() {
 
 #[test]
 fn dimension_and_pixel_limits_fail_the_job() {
-    let project = Project::new("limits");
+    // The two limits are checked in separate runs so each failure reason is
+    // tied to its own file.
+    let project = Project::new("limits-wide");
     project.write_input("wide.png", &header_only_png(16_384, 8, 8, 2));
+    let run = project.run();
+    assert_eq!(run.code, 1, "{}", log_paths(&project, &run));
+    assert!(run.stderr.contains("wide.png"), "{}", run.stderr);
+    assert!(run.stderr.contains("ConversionError"), "{}", run.stderr);
+    assert!(!run.stderr.contains("DecompressionBombError"), "{}", run.stderr);
+    assert!(!project.out_dir().join("wide.webp").exists());
+
+    let project = Project::new("limits-huge");
     project.write_input("huge.png", &header_only_png(16_000, 16_000, 8, 2));
     let run = project.run();
     assert_eq!(run.code, 1, "{}", log_paths(&project, &run));
-    assert!(run.stderr.contains("ConversionError"), "{}", run.stderr);
+    assert!(run.stderr.contains("huge.png"), "{}", run.stderr);
     assert!(
         run.stderr.contains("DecompressionBombError"),
         "{}",
         run.stderr
     );
-    assert!(!project.out_dir().join("wide.webp").exists());
+    assert!(!run.stderr.contains("ConversionError"), "{}", run.stderr);
     assert!(!project.out_dir().join("huge.webp").exists());
 }
 
@@ -807,15 +958,28 @@ fn dimension_and_pixel_limits_fail_the_job() {
 fn lossless_conversion_is_pixel_exact() {
     let project = Project::new("lossless");
     project.configure(&[("lossless", "true"), ("jpeg", "false")]);
-    let source = project.copy_fixture("plain.jpg");
+    for name in ["plain.jpg", "sample.png"] {
+        project.copy_fixture(name);
+    }
     let run = project.run();
     assert_eq!(run.code, 0, "{}", log_paths(&project, &run));
-    let decoded =
-        image::load_from_memory(&fs::read(project.out_dir().join("plain.webp")).unwrap()).unwrap();
-    let input = image::open(&source).unwrap();
-    assert_eq!(decoded.to_rgb8().into_raw(), input.to_rgb8().into_raw());
+    // The expected pixels are Pillow's decode of the input (checked in next to
+    // the fixtures), not a second decode with the same Rust decoder.
+    for (name, output) in [("plain.jpg", "plain.webp"), ("sample.png", "sample.webp")] {
+        let expected = fs::read(fixture(&format!("{name}.rgb"))).unwrap();
+        let decoded =
+            image::load_from_memory(&fs::read(project.out_dir().join(output)).unwrap()).unwrap();
+        assert_eq!(
+            decoded.to_rgb8().into_raw(),
+            expected,
+            "{name} does not match Pillow's decode"
+        );
+    }
 }
 
+/// Checks that the setting is accepted and clamped. It does not observe that
+/// two jobs really run at the same time; the timing side is covered by the
+/// benchmarks.
 #[test]
 fn parallel_jobs_setting_is_applied_and_clamped() {
     let project = Project::new("parallel");
@@ -870,7 +1034,11 @@ fn overwrite_disabled_reports_broken_symlink_destination() {
         if std::os::windows::fs::symlink_file(project.out_dir().join("missing-target"), &link)
             .is_err()
         {
-            // Creating symlinks needs a privilege; nothing to verify then.
+            // Creating symlinks needs a privilege; the result must say that the
+            // check did not run.
+            eprintln!(
+                "SKIP overwrite_disabled_reports_broken_symlink_destination: cannot create symbolic links"
+            );
             return;
         }
     }

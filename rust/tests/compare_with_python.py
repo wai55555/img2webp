@@ -29,6 +29,13 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "rust" / "tests" / "fixtures"
 CONFIG = ROOT / "config.ini"
 RUST_EXE = ROOT / "rust" / "target" / "release" / "img2webp.exe"
+native_exe = ROOT / "rust" / "target" / "release" / "img2webp"
+if not sys.platform.startswith("win") and native_exe.exists():
+    # A Windows build left in the same folder must not be picked up; the native
+    # binary is copied under the Windows name inside each throw-away project.
+    RUST_EXE = native_exe
+elif not RUST_EXE.exists() and native_exe.exists():
+    RUST_EXE = native_exe
 
 DEFAULT_FIXTURES = [
     "text.png",
@@ -194,16 +201,58 @@ def patched_config(patches: dict[str, str], for_python: bool = False) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-# Differences that the acceptance criteria allow, with the reason. Anything not
-# listed here fails the run; `--strict` also fails the listed ones.
-EXPECTED_DIFFERENCES = {
-    ("apng-16bit.png", ""): (
-        "16bit APNG is unsupported by design (Rust fails the job, Python converts)"
-    ),
-    ("cmyk-icc.jpg", "jpeg-convert"): (
-        "ICC profile bytes differ in the sRGB creation timestamp (4 bytes); pixels match"
-    ),
-}
+# Differences that the acceptance criteria allow, with the reason. The rescue
+# applies only when every reported problem is that documented difference; a
+# different failure of the same fixture still fails the run. `--strict` fails
+# even the documented ones.
+def expected_difference(
+    name: str, tag: str, report: dict, problems: list[str]
+) -> str | None:
+    if (name, tag) == ("apng-16bit.png", ""):
+        # Rust must fail the job and Python must convert it. Anything else
+        # (for example Rust succeeding, or a different exit code) is a real
+        # difference.
+        if (
+            report["exit"] == [0, 1]
+            and report["names"][0] == ["apng-16bit.webp"]
+            and report["names"][1] == []
+        ):
+            return "16bit APNG is unsupported by design (Rust fails the job, Python converts)"
+        return None
+    if (name, tag) == ("cmyk-icc.jpg", "jpeg-convert"):
+        # Only the ICC header may differ: the creation date/time (bytes 24-35)
+        # and the profile platform signature (bytes 40-43). Pixels, names, exit
+        # code and every other byte of the profile must match.
+        if report["exit"] != [0, 0]:
+            return None
+        if report["names"][0] != report["names"][1]:
+            return None
+        icc_problems = [problem for problem in problems if ": icc differs" in problem]
+        if len(icc_problems) != 1 or len(problems) != 1:
+            return None
+        icc_entries = [
+            entry for entry in report["outputs"] if entry.get("icc_equal") is False
+        ]
+        if len(icc_entries) != 1:
+            return None
+        entry = icc_entries[0]
+        if entry.get("icc_length")[0] != entry.get("icc_length")[1]:
+            return None
+        allowed = set(range(24, 36)) | set(range(40, 44))
+        offsets = entry.get("icc_diff_offsets") or []
+        if not offsets or any(offset not in allowed for offset in offsets):
+            return None
+        if any(
+            diff
+            for entry in report["outputs"]
+            for diff, _ in entry.get("pixels") or []
+        ):
+            return None
+        return (
+            "ICC header differs only in the creation date/time and the platform"
+            " signature; pixels match"
+        )
+    return None
 
 
 def tag_of(label: str) -> str:
@@ -288,11 +337,16 @@ def compare_fixture(name: str, root: Path, patches: dict[str, str] = None, tag: 
             [info.get("duration") for _, info in rs_frames],
         ]
         entry["exif"] = [describe_exif(py_frames[0][1]), describe_exif(rs_frames[0][1])]
-        entry["icc_equal"] = py_frames[0][1].get("icc_profile") == rs_frames[0][1].get("icc_profile")
-        entry["icc_length"] = [
-            len(py_frames[0][1].get("icc_profile") or b""),
-            len(rs_frames[0][1].get("icc_profile") or b""),
+        py_icc = py_frames[0][1].get("icc_profile") or b""
+        rs_icc = rs_frames[0][1].get("icc_profile") or b""
+        entry["icc_equal"] = py_icc == rs_icc
+        entry["icc_length"] = [len(py_icc), len(rs_icc)]
+        entry["icc_diff_offsets"] = [
+            index for index, (a, b) in enumerate(zip(py_icc, rs_icc)) if a != b
         ]
+        entry["icc_diff_bytes"] = abs(len(py_icc) - len(rs_icc)) + len(
+            entry["icc_diff_offsets"]
+        )
         entry["xmp_equal"] = py_frames[0][1].get("xmp") == rs_frames[0][1].get("xmp")
         pixel_results = []
         for (py_frame, _), (rs_frame, _) in zip(py_frames, rs_frames):
@@ -334,6 +388,7 @@ def main() -> int:
         return 2
     reports = []
     skipped: list[str] = []
+    missing: list[str] = []
     temporary = ROOT / ".compare-tmp"
     shutil.rmtree(temporary, ignore_errors=True)
     temporary.mkdir(parents=True)
@@ -344,6 +399,7 @@ def main() -> int:
             for name in fixtures:
                 if not (FIXTURES / name).exists():
                     print(f"missing fixture {name}", file=sys.stderr)
+                    missing.append(f"{name}{(' [' + tag + ']') if tag else ''}")
                     continue
                 if tag in RUST_ONLY_VARIANTS:
                     # The Python implementation cannot express these settings, so
@@ -359,6 +415,8 @@ def main() -> int:
         problems = []
         if report["exit"][0] != report["exit"][1]:
             problems.append(f"exit {report['exit']}")
+        if not report["stdout_match"]:
+            problems.append("progress output differs")
         if report["names"][0] != report["names"][1]:
             problems.append(f"names {report['names']}")
         for entry in report["outputs"]:
@@ -377,7 +435,9 @@ def main() -> int:
                 problems.append(f"{entry['file']}: exif {json.dumps(entry['exif'], ensure_ascii=False)}")
             if entry.get("icc_equal") is False:
                 problems.append(
-                    f"{entry['file']}: icc differs (lengths {entry['icc_length']})"
+                    f"{entry['file']}: icc differs"
+                    f" (lengths {entry['icc_length']},"
+                    f" {entry.get('icc_diff_bytes')} differing bytes)"
                 )
             if entry.get("xmp_equal") is False:
                 problems.append(f"{entry['file']}: xmp differs")
@@ -386,8 +446,8 @@ def main() -> int:
                     problems.append(
                         f"{entry['file']}: frame {index} pixel diff count={diff} max={worst}"
                     )
-        expected_reason = EXPECTED_DIFFERENCES.get(
-            (report["fixture"].split(" [")[0], tag_of(report["fixture"]))
+        expected_reason = expected_difference(
+            report["fixture"].split(" [")[0], tag_of(report["fixture"]), report, problems
         )
         if not problems:
             status = "OK"
@@ -420,7 +480,12 @@ def main() -> int:
         f" (+{expected_differences} expected differences,"
         f" {len(skipped)} rust-only cases excluded)"
     )
-    return 0 if failures == 0 else 1
+    if missing:
+        print(
+            f"missing fixtures: {', '.join(missing)} (they must be checked in)",
+            file=sys.stderr,
+        )
+    return 0 if failures == 0 and not missing else 1
 
 
 if __name__ == "__main__":

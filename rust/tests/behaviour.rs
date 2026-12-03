@@ -206,6 +206,185 @@ fn second_interrupt_skips_the_final_commit() {
     );
 }
 
+/// Runs the dispatcher on a helper thread so a regression shows up as a failed
+/// assertion instead of a test run that never ends.
+fn run_with_deadline(options: Options, timeout: Duration) -> i32 {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(dispatch::run(options));
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(code) => code,
+        Err(error) => panic!("the dispatcher did not terminate: {error}"),
+    }
+}
+
+/// A job that is waiting for memory budget has no worker and will never send a
+/// completion notification. An interrupt must still release its outstanding
+/// count, otherwise the process spins forever.
+#[test]
+fn interrupt_with_budget_waiting_jobs_terminates() {
+    let project = Project::new("interrupt-wait");
+    for index in 0..5 {
+        project.write_input(&format!("image{index}.png"), &no_colour_png("image"));
+    }
+    let probe = probe::probe(&project.input("image0.png")).unwrap();
+    let single = budget::estimate(&probe, 0);
+    let mut options = project.options();
+    options.budget_override = Some(single + single / 8);
+    options.parallel_override = Some(1);
+    options.interrupt_after = Some(1);
+    let code = run_with_deadline(options, Duration::from_secs(30));
+    assert_eq!(code, 130);
+    // Finished jobs are recorded, the queued ones are left for the next run.
+    let recorded = project.db_records();
+    assert!(
+        (1..5).contains(&recorded),
+        "unexpected record count: {recorded}"
+    );
+}
+
+/// The second interrupt must leave without the final commit even when jobs are
+/// still queued for budget.
+#[test]
+fn second_interrupt_with_budget_waiting_jobs_skips_the_commit() {
+    let project = Project::new("interrupt-wait2");
+    for index in 0..5 {
+        project.write_input(&format!("image{index}.png"), &no_colour_png("image"));
+    }
+    let probe = probe::probe(&project.input("image0.png")).unwrap();
+    let single = budget::estimate(&probe, 0);
+    let mut options = project.options();
+    options.budget_override = Some(single + single / 8);
+    options.parallel_override = Some(1);
+    options.interrupt_after = Some(1);
+    options.second_interrupt_after = Some(1);
+    let code = run_with_deadline(options, Duration::from_secs(30));
+    assert_eq!(code, 130);
+    assert_eq!(
+        project.db_records(),
+        0,
+        "the second interrupt must skip the final commit"
+    );
+}
+
+/// A worker that never returns must not keep the process alive after the
+/// stagnation cut-off fires.
+#[test]
+fn stagnation_cut_off_terminates_despite_a_stuck_worker() {
+    let project = Project::new("stuck-worker");
+    for index in 0..2 {
+        project.write_input(&format!("image{index}.png"), &no_colour_png("image"));
+    }
+    let probe = probe::probe(&project.input("image0.png")).unwrap();
+    let single = budget::estimate(&probe, 0);
+    let mut options = project.options();
+    options.budget_override = Some(single + single / 8);
+    // Two workers: one is stuck in the second stage, the other one has to be
+    // able to see the queued job.
+    options.parallel_override = Some(2);
+    options.stagnation_timeout = Some(Duration::from_millis(500));
+    options.faults = Some(Arc::new(dispatch::Faults {
+        hang_stage2_for: Some(0),
+        ..dispatch::Faults::default()
+    }));
+    let code = run_with_deadline(options, Duration::from_secs(30));
+    assert_eq!(code, 2, "the stagnation cut-off must end the run");
+}
+
+/// The cut-off is for a head that makes no progress, so a healthy long run
+/// that keeps the queue busy must not be killed.
+#[test]
+fn stagnation_clock_restarts_when_the_queue_head_moves() {
+    let project = Project::new("stagnation-progress");
+    for index in 0..4 {
+        project.write_input(&format!("image{index}.png"), &no_colour_png("image"));
+    }
+    let probe = probe::probe(&project.input("image0.png")).unwrap();
+    let single = budget::estimate(&probe, 0);
+    let mut options = project.options();
+    options.budget_override = Some(single + single / 8);
+    options.parallel_override = Some(2);
+    options.stagnation_timeout = Some(Duration::from_millis(300));
+    // Each grant is followed by a short commit delay, so the total run takes
+    // longer than the cut-off while the queue head keeps moving.
+    options.commit_hook = Some(Arc::new(|_: &Path| {
+        std::thread::sleep(Duration::from_millis(120));
+    }));
+    let code = run_with_deadline(options, Duration::from_secs(60));
+    assert_eq!(code, 0, "a progressing queue must not be cut off");
+    assert_eq!(project.db_records(), 4);
+}
+
+/// A copy job does not take a budget grant in the normal sense, but a lost
+/// completion notification must still be reclaimed.
+#[test]
+fn lost_copy_notification_is_reclaimed_by_reconcile() {
+    let project = Project::new("lost-copy");
+    project.write_input("copied.webp", &fs::read(fixture("sample.webp")).unwrap());
+    let mut options = project.options();
+    options.parallel_override = Some(1);
+    options.faults = Some(Arc::new(dispatch::Faults {
+        drop_finished_for: Some(0),
+        ..dispatch::Faults::default()
+    }));
+    let code = run_with_deadline(options, Duration::from_secs(30));
+    assert_eq!(code, 1);
+    assert_eq!(project.db_records(), 0);
+}
+
+/// The budget wait really happens: the dispatcher reports each wait and each
+/// grant, and no job is granted before the head of the queue is served.
+#[test]
+fn jobs_wait_for_budget_in_fifo_order() {
+    let project = Project::new("budget-order");
+    for index in 0..4 {
+        project.write_input(&format!("image{index}.png"), &no_colour_png("image"));
+    }
+    let probe = probe::probe(&project.input("image0.png")).unwrap();
+    let single = budget::estimate(&probe, 0);
+    let events: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&events);
+    let mut options = project.options();
+    options.budget_override = Some(single + single / 8);
+    options.parallel_override = Some(2);
+    options.hook = Some(Arc::new(move |event: &str| {
+        if event.starts_with("budget-") {
+            recorded.lock().unwrap().push(event.to_string());
+        }
+    }));
+    let code = run_with_deadline(options, Duration::from_secs(60));
+    assert_eq!(code, 0);
+    let events = events.lock().unwrap().clone();
+    let waits = events
+        .iter()
+        .filter(|event| event.starts_with("budget-wait:"))
+        .count();
+    assert!(waits > 0, "no job waited for budget: {events:?}");
+    let waited: Vec<usize> = events
+        .iter()
+        .filter_map(|event| event.strip_prefix("budget-wait:"))
+        .map(|id| id.parse().unwrap())
+        .collect();
+    let granted: Vec<usize> = events
+        .iter()
+        .filter_map(|event| event.strip_prefix("budget-grant:"))
+        .map(|id| id.parse().unwrap())
+        .collect();
+    assert_eq!(granted.len(), 4, "every job is granted once: {events:?}");
+    // Jobs that waited are served in the order they started waiting.
+    let granted_after_waiting: Vec<usize> = granted
+        .iter()
+        .copied()
+        .filter(|id| waited.contains(id))
+        .collect();
+    assert_eq!(
+        granted_after_waiting, waited,
+        "the budget queue is not first-come-first-served: {events:?}"
+    );
+}
+
 #[test]
 fn interrupt_before_start_prints_the_initial_message() {
     let project = Project::new("interrupt-init");
@@ -235,6 +414,19 @@ fn startup_cleanup_removes_old_temp_files_but_keeps_tracked_ones() {
         atime_ns: 1_000_000_000_000_000_000,
     };
     img2webp::fs_util::apply_record_times(&old_temp, &old).unwrap();
+    // The age guard uses the creation time. On a filesystem that does not
+    // record it the condition cannot be expressed, so say that instead of
+    // failing on an environment limitation.
+    let expressible = img2webp::fs_util::creation_time(&fs::metadata(&old_temp).unwrap())
+        .and_then(|created| std::time::SystemTime::now().duration_since(created).ok())
+        .map(|age| age > Duration::from_secs(60))
+        .unwrap_or(false);
+    if !expressible {
+        eprintln!(
+            "SKIP startup_cleanup_removes_old_temp_files_but_keeps_tracked_ones:              the filesystem does not record a usable creation time"
+        );
+        return;
+    }
     let mut options = project.options();
     options.cleanup_min_age = Some(Duration::from_secs(60));
     let code = dispatch::run(options);
@@ -343,21 +535,22 @@ fn python_database_copy_records_are_reused_and_conversions_rebuilt() {
         .unwrap();
     }
     // The checked-in database was produced on POSIX by the Python version.
-    // Normalise the platform and ctime values so it looks like a Windows-made
-    // database (the signature compatibility itself is what is under test).
+    // Normalise the platform to the one this build uses and take the ctime from
+    // the copied input file (the signature compatibility itself is what is
+    // under test).
     fs::copy(source.join("python-state.sqlite3"), project.db_path()).unwrap();
     {
         let connection = rusqlite::Connection::open(project.db_path()).unwrap();
         let mut statement = connection
-            .prepare("SELECT source_path, settings FROM completed_jobs")
+            .prepare("SELECT source_path, destination_path, settings FROM completed_jobs")
             .unwrap();
-        let rows: Vec<(String, String)> = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        let rows: Vec<(String, String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap()
             .flatten()
             .collect();
         drop(statement);
-        for (source_path, settings) in rows {
+        for (source_path, destination_path, settings) in rows {
             let input = project.input(
                 Path::new(&source_path)
                     .file_name()
@@ -365,19 +558,39 @@ fn python_database_copy_records_are_reused_and_conversions_rebuilt() {
                     .to_str()
                     .unwrap(),
             );
-            let created = fs::metadata(&input)
-                .unwrap()
-                .created()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_nanos() as i64)
+            let output = project.out_dir().join(destination_path.replace('/', "\\"));
+            let input_metadata = fs::metadata(&input).unwrap();
+            let output_metadata = fs::metadata(&output).unwrap();
+            let created = img2webp::fs_util::ctime_ns(&input_metadata)
+                .map(|value| value as i64)
                 .unwrap_or(0);
-            let settings = settings.replace("\"platform\":\"posix\"", "\"platform\":\"nt\"");
+            let platform = if cfg!(windows) { "nt" } else { "posix" };
+            let settings = settings.replace(
+                "\"platform\":\"posix\"",
+                &format!("\"platform\":\"{platform}\""),
+            );
+            // Git does not keep modification times, so the stat values the
+            // Python version recorded are replaced by the ones the copies
+            // actually have. Sizes, paths and the signature stay as recorded.
             connection
                 .execute(
-                    "UPDATE completed_jobs SET source_ctime_ns = ?1, settings = ?2
-                     WHERE source_path = ?3",
-                    rusqlite::params![created, settings, source_path],
+                    "UPDATE completed_jobs
+                     SET source_ctime_ns = ?1,
+                         source_mtime_ns = ?2,
+                         source_size = ?3,
+                         output_mtime_ns = ?4,
+                         output_size = ?5,
+                         settings = ?6
+                     WHERE source_path = ?7",
+                    rusqlite::params![
+                        created,
+                        img2webp::fs_util::mtime_ns(&input_metadata).unwrap_or(0) as i64,
+                        input_metadata.len() as i64,
+                        img2webp::fs_util::mtime_ns(&output_metadata).unwrap_or(0) as i64,
+                        output_metadata.len() as i64,
+                        settings,
+                        source_path
+                    ],
                 )
                 .unwrap();
         }
@@ -388,11 +601,54 @@ fn python_database_copy_records_are_reused_and_conversions_rebuilt() {
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .collect();
     assert!(output_names.iter().any(|name| name == "sample.webp"));
-    let code = dispatch::run(project.options());
+
+    let copy_record = |project: &Project| -> (String, i64, i64) {
+        let connection = rusqlite::Connection::open(project.db_path()).unwrap();
+        connection
+            .query_row(
+                "SELECT settings, output_size, output_mtime_ns FROM completed_jobs
+                 WHERE source_path = 'sample.webp'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+    let before = copy_record(&project);
+
+    let reuse_events: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&reuse_events);
+    let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&commits);
+    let mut options = project.options();
+    options.hook = Some(Arc::new(move |event: &str| {
+        if event.starts_with("reuse:") {
+            recorded.lock().unwrap().push(event.to_string());
+        }
+    }));
+    options.commit_hook = Some(Arc::new(move |_: &Path| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    let code = dispatch::run(options);
     assert_eq!(code, 0);
-    // The copy record is reused; the conversion is rebuilt once (pipeline 3).
-    let records = project.db_records();
-    assert_eq!(records, 2);
+
+    // The copy really is reused (not rebuilt), and its record is untouched.
+    let events = reuse_events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|event| event == "reuse:sample.webp"),
+        "the copy record must be reused: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event == "reuse:image.png"),
+        "the conversion must be rebuilt: {events:?}"
+    );
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        1,
+        "exactly the conversion must be rebuilt"
+    );
+    assert_eq!(copy_record(&project), before);
+    assert_eq!(project.db_records(), 2);
 }
 
 #[test]
@@ -472,6 +728,38 @@ fn worker_panic_becomes_a_job_failure_with_final_commit() {
             .collect()
     };
     assert_eq!(rows, vec!["image1.png".to_string()], "unexpected records");
+}
+
+/// An FFI panic is fatal: the run ends with code 2 and nothing is committed,
+/// and the run state stays "running" so the next start cleans up.
+#[test]
+fn ffi_panic_ends_the_run_without_a_commit() {
+    let project = Project::new("ffi-panic");
+    for index in 0..2 {
+        project.write_input(&format!("image{index}.png"), &no_colour_png("image"));
+    }
+    let mut options = project.options();
+    options.parallel_override = Some(1);
+    options.faults = Some(Arc::new(dispatch::Faults {
+        panic_in_ffi_for: Some(0),
+        ..dispatch::Faults::default()
+    }));
+    let code = run_with_deadline(options, Duration::from_secs(30));
+    assert_eq!(code, 2);
+    assert_eq!(
+        project.db_records(),
+        0,
+        "an FFI panic must not commit records"
+    );
+    let connection = rusqlite::Connection::open(project.db_path()).unwrap();
+    let value: String = connection
+        .query_row(
+            "SELECT value FROM img2webp_meta WHERE key = 'last_exit'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(value, "running");
 }
 
 #[test]

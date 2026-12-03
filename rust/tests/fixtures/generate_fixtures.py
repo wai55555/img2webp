@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gzip
 import struct
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -274,6 +275,23 @@ def write_apng() -> None:
     )
 
 
+def write_oriented_jpeg_with_comment() -> None:
+    """Orientation plus an Exif comment: rotating the pixels must keep the
+    comment and drop the orientation tag."""
+    image = Image.new("RGB", (3, 2), "red")
+    exif = piexif.dump(
+        {
+            "0th": {piexif.ImageIFD.Orientation: 6},
+            "Exif": {
+                piexif.ExifIFD.UserComment: piexif.helper.UserComment.dump(
+                    "rotated comment", encoding="unicode"
+                )
+            },
+        }
+    )
+    image.save(HERE / "rotated-comment.jpg", exif=exif)
+
+
 def write_16bit_apng() -> None:
     """A 16-bit APNG (unsupported by the Rust version by design)."""
     width = height = 4
@@ -326,6 +344,109 @@ def write_stealth() -> None:
         plain_png(HERE / f"plain16-gray{color}.png", depth, color)
 
 
+def _idat_stream(path: Path) -> bytes:
+    """Concatenates the IDAT payloads of a PNG file (the zlib stream)."""
+    data = path.read_bytes()
+    position = 8
+    stream = bytearray()
+    while position + 8 <= len(data):
+        length = struct.unpack(">I", data[position : position + 4])[0]
+        kind = data[position + 4 : position + 8]
+        if kind == b"IDAT":
+            stream.extend(data[position + 8 : position + 8 + length])
+        position += 12 + length
+    return bytes(stream)
+
+
+def _frame_stream(color: str, size: tuple[int, int]) -> bytes:
+    """zlib stream of one filter-0 RGBA frame."""
+    width, height = size
+    pixel = Image.new("RGBA", size, color).tobytes()
+    stride = width * 4
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        rows.extend(pixel[y * stride : (y + 1) * stride])
+    return zlib.compress(bytes(rows))
+
+
+def _apng(path: Path, default_stream: bytes, size: tuple[int, int], frames) -> None:
+    """APNG with a separate default image (IDAT) and `frames` animation frames.
+
+    `frames` is a list of `(colour, delay_num, delay_den)`; the timings are the
+    same shape Pillow writes.
+    """
+    width, height = size
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    data = bytearray(b"\x89PNG\r\n\x1a\n")
+    data += chunk(b"IHDR", ihdr)
+    data += chunk(b"acTL", struct.pack(">II", len(frames), 0))
+    data += chunk(b"IDAT", default_stream)
+    sequence = 0
+    for color, delay_num, delay_den in frames:
+        fctl = struct.pack(
+            ">IIIIIHHBB", sequence, width, height, 0, 0, delay_num, delay_den, 0, 0
+        )
+        data += chunk(b"fcTL", fctl)
+        sequence += 1
+        data += chunk(b"fdAT", struct.pack(">I", sequence) + _frame_stream(color, size))
+        sequence += 1
+    data += chunk(b"IEND", b"")
+    path.write_bytes(bytes(data))
+
+
+def write_apng_stealth() -> None:
+    """APNGs whose default image carries a Stealth PNG Info payload.
+
+    The Stealth text is read from the frame the image is opened with, which for
+    a separate default image is the IDAT image and not an animation frame.
+    `apng-default-stealth-single.png` leaves one animation frame (the still
+    branch of the conversion) and `apng-default-stealth.png` two (the animation
+    branch).
+    """
+    size = (40, 30)
+    payload = "生成情報 default-image".encode()
+    with tempfile.TemporaryDirectory() as temporary:
+        still = Path(temporary) / "still.png"
+        make_png(still, 8, 6, "alpha", payload, "info", 0, size=size)
+        default_stream = _idat_stream(still)
+    _apng(
+        HERE / "apng-default-stealth-single.png",
+        default_stream,
+        size,
+        [("red", 70, 1000)],
+    )
+    _apng(
+        HERE / "apng-default-stealth.png",
+        default_stream,
+        size,
+        [("red", 70, 1000), ("blue", 130, 1000)],
+    )
+    # Default image plus one animation frame: the conversion has to fall back to
+    # a still image.
+    _apng(
+        HERE / "apng-default-single.png",
+        _frame_stream("white", size),
+        size,
+        [("red", 70, 1000)],
+    )
+
+
+def write_expected_reference() -> None:
+    """Writes Pillow's own decode/read results as the expected values.
+
+    The pixel and metadata checks compare against these files instead of the
+    Rust decoders, so a systematic error in the Rust side cannot make both
+    sides of a comparison wrong in the same way.
+    """
+    for name in ("plain.jpg", "sample.png"):
+        with Image.open(HERE / name) as image:
+            (HERE / f"{name}.rgb").write_bytes(image.convert("RGB").tobytes())
+    with Image.open(HERE / "text.png") as image:
+        (HERE / "text.png.icc").write_bytes(image.info.get("icc_profile") or b"")
+        (HERE / "text.png.xmp").write_bytes(image.info.get("xmp") or b"")
+
+
 def write_misc() -> None:
     (HERE / "broken.png").write_bytes(b"not a PNG at all")
     Image.new("RGB", (2, 2), "red").save(HERE / "sample.png")
@@ -375,8 +496,11 @@ def main() -> None:
     write_gifs()
     write_jpegs()
     write_apng()
+    write_oriented_jpeg_with_comment()
     write_16bit_apng()
     write_stealth()
+    write_apng_stealth()
+    write_expected_reference()
     write_misc()
     print(f"fixtures written to {HERE}")
 

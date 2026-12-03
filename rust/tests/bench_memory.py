@@ -2,6 +2,9 @@
 
 Builds a long APNG, runs the release binary on it and records wall time and the
 peak working set of the child process (the same yardstick `benchmark.py` uses).
+This script only measures and records; comparing the peak with the memory
+budget (§3.4) and the acceptance criteria is a manual step.
+
 Run with a Windows Python so the Windows binary is measured from the same OS:
 
     C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python310\\python.exe \\

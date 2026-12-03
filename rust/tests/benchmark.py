@@ -8,6 +8,11 @@ bytes. Run with a Windows Python so both implementations use the same OS:
         rust\\tests\\benchmark.py
 
 The results are appended to `doc/img2webp-rust-phase0.md`.
+
+This script only measures and records. Comparing the numbers with the §4.2
+acceptance criteria (still-image batches at least 2x faster, no category more
+than 5% slower for a single file, Stealth negative case within 10%) is a manual
+step: the script does not fail when a criterion is missed.
 """
 
 from __future__ import annotations

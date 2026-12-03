@@ -1,7 +1,11 @@
 """Job-parallelism measurement (design spec §4.1 H1/H5, §4.3).
 
 Runs the release binary on one corpus with different `parallel_jobs` values and
-reports the median wall time, so that the scaling hypotheses can be judged:
+reports the median wall time, so that the scaling hypotheses can be judged. The
+judgement itself is manual: the script does not fail when a hypothesis is
+refuted.
+
+The hypotheses:
 
 - H1: the still-image batch shrinks to roughly the core count. Refuted when the
   total time shortens by less than 20% even at the physical core count.
