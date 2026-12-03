@@ -227,8 +227,9 @@ cargo test --no-default-features                       # リリース相当の�
 ## 6. テスト実行結果
 
 ```
-cargo test                        # 65 unit + 23 behaviour + 39 e2e = 127 件、失敗 0
-cargo test --no-default-features  # 同じ件数（リリース相当の読み替え）
+cargo test                        # Linux: 68 unit + 27 behaviour + 39 e2e = 134 件、失敗 0
+                                  # Windows: 67 unit + 27 behaviour + 41 e2e = 135 件、失敗 0
+cargo test --no-default-features  # 同じ件数（リリース相当の読み替え。Windows でも 135 件、失敗 0）
 python3 doc/tools/check_spec_references.py  # 設計書の相互参照はすべて解決
 ```
 

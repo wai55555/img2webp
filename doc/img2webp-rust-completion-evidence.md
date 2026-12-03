@@ -97,7 +97,7 @@ Final state of the Python implementation before the Rust port
 
 ### 1.4 UNC テストが実際に走ったことの確認
 
-`unc_paths_are_supported_for_input_and_output` は管理共有に到達できないと `SKIP ...` を標準エラーに出して return する（検証しなかったことが分かる形）。今回は Windows 側で共有が生きていることを確認した:
+`unc_paths_are_supported_for_input_and_output` は管理共有に到達できないと `SKIP ...` を標準エラーに出して return する（検証しなかったことが分かる形）。Windows 側で共有が生きていることを確認した:
 
 ```
 $ powershell.exe -NoProfile -Command "Test-Path '\\localhost\C$'; ..."
@@ -105,7 +105,9 @@ True
 ADMIN$,C$,D$,E$,IPC$
 ```
 
-したがってスキップ分岐は踏んでおらず、実 UNC パスで通過している。ただしこの「無言スキップ」構造自体は、共有が無い環境での緑を実力を伴わない緑にする（証跡としての弱さ）。
+したがってスキップ分岐は踏んでおらず、実 UNC パスで通過している。スキップ時は `SKIP ...` を出し、黙って緑にはしない。
+
+Windows 実機（`\\localhost\C$` 配下の一時フォルダ）で実行したところ、出力先の WAL ジャーナルが `disk I/O error`（`SQLITE_IOERR_IN_PAGE`）で失敗して起動できない不具合が見つかった。WAL 使用中の I/O エラー全般でロールバックジャーナルへ切り替えるよう修正し、`WARN: 出力フォルダで WAL を有効にできないため、状態 DB をロールバックジャーナルで使用します` を出して変換できることを確認した。
 
 ---
 
@@ -638,8 +640,9 @@ $ python3 doc/tools/check_spec_references.py    # all cross references resolve
 ## 12.1 追加変更の回帰確認
 
 ```
-$ cargo test                        # 65 unit + 23 behaviour + 39 e2e = 127 件、失敗 0
-$ cargo test --no-default-features  # 同じ 127 件、失敗 0
+$ cargo test                        # Linux: 68 unit + 27 behaviour + 39 e2e = 134 件、失敗 0
+                                    # Windows: 67 unit + 27 behaviour + 41 e2e = 135 件、失敗 0
+$ cargo test --no-default-features  # 同じ件数、失敗 0（Windows でも実行）
 $ python3 doc/tools/check_spec_references.py   # all cross references resolve
 $ .venv/bin/python rust/tests/compare_with_python.py
   35/37 または 36/37 fixtures equivalent (+2 または +1 expected differences, 6 rust-only cases excluded)  exit 0

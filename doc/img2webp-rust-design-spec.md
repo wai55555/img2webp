@@ -549,7 +549,7 @@ Phase 2 以降の最終形（現行）:
 
 ### 9.4 設計書からの主な差異
 
-§3.3 の `webp` クレートは採用せず `libwebp-sys` 0.14.4 を直接使う（同梱 libwebp が 1.3.1 対 1.6.0 で画素が変わるため。`webp::WebPConfig::new()` も decoder ABI を渡す不具合を持つ）。ピクチャは Pillow と同じ ARGB（`use_argb = 1`）でインポートする。メタデータの格納は `img-parts` ではなく自前 RIFF 書き換えで行い、`Cargo.lock` の読み取りは `cargo metadata --offline` ではなく lock の直接パースによる。16bit グレースケールの 8bit 化は `min(v, 255)` クリップ、GIF の背景色は `(index, index, index, 255)`、UserComment は UTF-16BE とする。これらはいずれも Phase 0 の実測に基づく。UNC 出力では SQLite の WAL が SMB 上で共有メモリを作れないため、その場合だけロールバックジャーナルへフォールバックして WARN を出す（管理共有 `\\localhost\C$` で実測）。詳細と未達項目（実際の FFI パニックの注入、A1111/NovelAI の実画像、コールド I/O 計測）は実装記録 §5・§7 にある。
+§3.3 の `webp` クレートは採用せず `libwebp-sys` 0.14.4 を直接使う（同梱 libwebp が 1.3.1 対 1.6.0 で画素が変わるため。`webp::WebPConfig::new()` も decoder ABI を渡す不具合を持つ）。ピクチャは Pillow と同じ ARGB（`use_argb = 1`）でインポートする。メタデータの格納は `img-parts` ではなく自前 RIFF 書き換えで行い、`Cargo.lock` の読み取りは `cargo metadata --offline` ではなく lock の直接パースによる。16bit グレースケールの 8bit 化は `min(v, 255)` クリップ、GIF の背景色は `(index, index, index, 255)`、UserComment は UTF-16BE とする。これらはいずれも Phase 0 の実測に基づく。UNC 出力では SQLite の WAL が SMB 上で共有メモリを作れない（`disk I/O error` を含む）ため、WAL 使用中の I/O エラーではロールバックジャーナルへフォールバックして WARN を出す（管理共有 `\\localhost\C$` で実測）。詳細と未達項目（実際の FFI パニックの注入、A1111/NovelAI の実画像、コールド I/O 計測）は実装記録 §5・§7 にある。
 
 ### 9.5 相互参照の機械照合
 
