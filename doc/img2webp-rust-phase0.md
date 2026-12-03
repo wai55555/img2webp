@@ -46,10 +46,10 @@
 ### 3.1 画素等価性の合格基準（確定）
 
 - 同一 libwebp 版（1.6.0）・同一設定では、**静止画・アニメーションの双方で画素の完全一致を要求する**。
-- 実測（`rust/tests/compare_with_python.py`、**42 ケース**）: 画素差 0（合格基準内）。内訳は PNG（8bit RGBA/RGB/パレット、16bit RGB/RGBA/LA/グレー、Stealth 8/16bit、gzip/zlib/info、フィルタ 0〜4）、GIF（全面・部分フレーム・disposal 1/2/3・背景色あり）、APNG（default_image あり/なし）、JPEG（RGB/グレー/CMYK/CMYK+ICC/Orientation）、コピー（JPEG/WebP/WebM）。lossless／lossy、method 0/4、exact、metadata 有無の各変種を含む。
-- CMS 経路（CMYK/L/LA＋ICC）だけは ICC プロファイルのバイト列が一致しない（sRGB プロファイルの作成日時 4 バイト）。**合格基準は「画素完全一致＋出力 ICC が sRGB として解釈できること」**とし、ICC バイトの一致は求めない。
+- 実測（`rust/tests/compare_with_python.py`、**42 ケース**）: **40 ケースが完全等価**。残り 2 件は既定の許容差（16bit APNG は設計どおり Rust がジョブ単位で失敗し Python が変換する、`cmyk-icc.jpg` は ICC ヘッダの作成日時とプラットフォーム署名のみが異なり画素は一致）。内訳は PNG（8bit RGBA/RGB/パレット、16bit RGB/RGBA/LA/グレー、Stealth 8/16bit、gzip/zlib/info、フィルタ 0〜4）、GIF（全面・部分フレーム・disposal 1/2/3・背景色あり）、APNG（default_image あり/なし）、JPEG（RGB/グレー/CMYK/CMYK+ICC/Orientation）、コピー（JPEG/WebP/WebM）。lossless／lossy、method 0/4、exact、metadata 有無の各変種を含む。
+- CMS 経路（CMYK/L/LA＋ICC）は、ICC プロファイルのヘッダ（作成日時とプラットフォーム署名）だけが一致しない場合がある。**合格基準は「画素完全一致＋出力 ICC が sRGB として解釈できること」**とし、ICC バイトの一致は求めない。
 - ファイルサイズは合格基準に含めない（実測差は全体で +0.11%）。
-- 16bit APNG は §3.4 の決定どおり未対応（ジョブ単位の失敗）で、比較対象から除外する。
+- 16bit APNG は §3.4 の決定どおり Rust 版は未対応（ジョブ単位の失敗）。比較では「Rust が失敗し Python が変換する」ことを想定差分として扱う。
 
 ### 3.2 BUG-06（Windows 作成日時）
 

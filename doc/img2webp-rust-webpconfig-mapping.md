@@ -25,7 +25,7 @@ WebPConfigInitInternal(&mut config, WEBP_PRESET_DEFAULT, quality, WEBP_ENCODER_A
 | # | フィールド | libwebp 既定 | Pillow 静止画 | Pillow アニメ | img2webp 静止画 | img2webp アニメ | 一致 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `lossless` | 0 | `lossless` kwarg（既定 `False`） | 同左 | `config.lossless` | 同左 | ○ |
-| 2 | `quality` | 呼び出し引数（`WebPConfigInit` は 75） | `quality` kwarg（Pillow 既定 80） | 同左 | `config.quality`（既定 90） | 同左 | ○（同じ値を渡す） |
+| 2 | `quality` | 呼び出し引数（`WebPConfigInit` は 75） | `quality` kwarg（Pillow 既定 80） | 同左 | `config.quality`（必須。同梱 `config.ini` は 90） | 同左 | ○（同じ値を渡す） |
 | 3 | `method` | 4 | `method` kwarg（Pillow 既定 **4**） | `method` kwarg（Pillow 既定 **0**） | `method_still()`（既定 4） | `method_animation()`（既定 0） | ○ |
 | 4 | `image_hint` | `WEBP_HINT_DEFAULT` | 設定しない | 設定しない | 設定しない | 設定しない | ○ |
 | 5 | `target_size` | 0 | 設定しない | 設定しない | 設定しない | 設定しない | ○ |
@@ -58,10 +58,10 @@ WebPConfigInitInternal(&mut config, WEBP_PRESET_DEFAULT, quality, WEBP_ENCODER_A
 
 ## 3. この表から確定する 4 つの判断
 
-1. **明示設定は 6 フィールドだけ**（`quality` / `lossless` / `method` / `exact` / `alpha_quality` / `thread_level`）。残り 23 フィールドは libwebp の既定値に委ねる。Pillow も同じ 6 フィールド（アニメの `exact` を除く）しか設定しないため、既定値のまま一致する。
+1. **明示設定は 6 フィールドだけ**（`quality` / `lossless` / `method` / `exact` / `alpha_quality` / `thread_level`）。残り 23 フィールドは libwebp の既定値に委ねる。Pillow が設定するのはこのうち `thread_level` を除く 5 フィールド（アニメでは `exact` も除く）で、`thread_level` はジョブ並列との二重並列化を避けるための img2webp 側の明示設定である。
 2. **`alpha_quality = 100` と `thread_level = 0` は「明示するが値は既定と同じ」**。前者は Pillow が明示する値に合わせるため、後者はジョブ並列との二重並列化を避ける設計判断（§3.6）を既定値に依存させないため。
 3. **アニメーションの `exact` は 0 固定が正しい**。Pillow の `_save_all` は `exact` を `WebPAnimEncoder.add` に渡さないため、Pillow 側も 0 になる。`img2webp` の `encode_animation` が `exact` を無視するのは**仕様どおり**で、欠落ではない（照合時に疑義が出たため明記する）。
-4. **`quality` の既定値だけは Pillow（80）と異なる 90 を使う**。これは本ツールの設定値であり、同じ 90 を両実装に渡して比較している（`rust/tests/compare_with_python.py` は `config.ini` の 90 を使う）。既定値の差ではなく設定値の差。
+4. **同梱 `config.ini` の `quality` は 90 で、Pillow の既定 80 と異なる**。`quality` は設定ファイルの必須項目でコード既定値は無く、90 はテンプレートの値である。比較では同じ 90 を両実装に渡している（`rust/tests/compare_with_python.py` は `config.ini` の値を使う）。
 
 ## 4. 裏付け
 

@@ -89,6 +89,8 @@ cargo build --release --no-default-features --locked
 
 設定は現行の `config.ini` がそのまま動きます。次の任意項目を追加できます（省略時は現行と同じ挙動）。
 
+> **移行時の注意**: `preserve.stealth` と `preserve.stealth_max_pixels` は Rust 版だけの項目です。Python 版は未知のキーを設定エラーにするため、同梱の `config.ini` ではコメントアウトしています。この 2 項目を有効にしたまま Python 版へ戻す（ロールバックする）場合は、`config.ini` からこの 2 行を外してください。手順の全体は [`doc/img2webp-rust-migration.md`](doc/img2webp-rust-migration.md) を参照してください。
+
 | 項目 | 説明 |
 | --- | --- |
 | `webp.lossless` | `true` で lossless 圧縮（既定 `false`） |

@@ -142,7 +142,7 @@ cargo test --no-default-features                       # リリース相当の�
 
 ## 3. 変換シグネチャのゴールデン文字列
 
-### Phase 1 時点の暫定形（履歴。`pipeline` は 3 で固定していた）
+### 最終形（現行。`pipeline` は 4）
 
 ```
 {"action":"convert","exact":false,"lossless":false,"metadata":true,"method_animation":0,"method_still":4,"missing_duration_ms":80,"pipeline":4,"platform":"nt","quality":90,"stealth":true,"stealth_max_pixels":16777216,"timestamps":true}
@@ -184,7 +184,7 @@ cargo test --no-default-features                       # リリース相当の�
 | 13 | 標準出力・標準エラーへの書き込み失敗はジョブ成否に数えない | `Reporter`（失敗したら以後の表示を打ち切る） | 実装のみ（パイプ切断の自動テストなし） |
 | 16 | チャンク CRC が壊れた PNG を Pillow と同じく変換する（CRC を計算し直し `WARN`） | `convert::repair_png_crcs` | `tests/e2e.rs::png_with_a_bad_chunk_crc_is_converted_with_a_warning`、`compare_with_python.py`（出力バイト一致） |
 | 15 | Stealth 走査の設定（`stealth`／`stealth_max_pixels`）を追加し、上限超過の 16bit PNG は走査を省略して WARN を出す（2026-11-27 の利用者決定。§4.2） | `src/convert.rs::skip_stealth_scan`、`src/config.rs` | `tests/e2e.rs::stealth_scan_is_skipped_above_the_pixel_cap`、`stealth_scan_can_be_disabled_in_the_config` |
-| 14 | ディスパッチャ／FFI パニック時は最終 commit なし | `dispatch::run` の `catch_unwind`、`webp_encode::FFI_ACTIVE` | ディスパッチャ／FFI パニックの注入は未実施（ワーカーパニックは試験済み） |
+| 14 | ディスパッチャ／FFI パニック時は最終 commit なし | `dispatch::run` の `catch_unwind`、`webp_encode::FFI_ACTIVE` | 故障注入で確認（`tests/behaviour.rs::dispatcher_panic_exits_two_without_final_commit`、`ffi_panic_ends_the_run_without_a_commit`） |
 
 ## 5. 設計書からの差異（実装時に確定したもの）
 
@@ -227,16 +227,16 @@ cargo test --no-default-features                       # リリース相当の�
 ## 6. テスト実行結果
 
 ```
-cargo test                        # 49 unit + 14 behaviour + 36 e2e = 99 件、失敗 0
+cargo test                        # 65 unit + 23 behaviour + 39 e2e = 127 件、失敗 0
 cargo test --no-default-features  # 同じ件数（リリース相当の読み替え）
 python3 doc/tools/check_spec_references.py  # 設計書の相互参照はすべて解決
 ```
 
-件数は 2026-11-27 の照合時に実行して確認した（`img2webp-rust-completion-evidence.md` §3.1）。照合で追加したテスト（`webp_encode::tests::picture_is_freed_when_the_thread_unwinds`、`ffi_flag_is_thread_local`、`e2e::png_with_a_bad_chunk_crc_fails_the_job`）を含む。
+件数は 2026-11-27 の照合時に実行して確認した（`img2webp-rust-completion-evidence.md` §3.1）。照合で追加したテスト（`webp_encode::tests::picture_is_freed_when_the_thread_unwinds`、`ffi_flag_is_thread_local`、`e2e::png_with_a_bad_chunk_crc_is_converted_with_a_warning`）を含む。
 
 ## 7. 残っている未達・未検証項目
 
-- 実際の FFI パニックの注入（FFI 中にパニックを起こす手段が無いため、分類ロジックの単体テストで代替）。
+- 実際の libwebp 呼び出し中のパニックの注入（C 側の状態を壊さずに注入する手段が無いため、フォールト注入フックでスレッドを FFI 中と印付けてからパニックさせ、分類・通知・終了コードの経路を確認している）。
 - 標準出力・標準エラーへの書き込み失敗（閉じたパイプ）の自動テスト（実装は `Reporter` で打ち切り）。
 - A1111／NovelAI の実画像での読み戻し（同じ構造のフィクスチャで代替）。
 - コールド I/O 状態での計測（OS のキャッシュ制御ができず未実施）。

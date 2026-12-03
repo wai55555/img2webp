@@ -1,6 +1,6 @@
 # img2webp Rust 版 完了申告の照合証跡
 
-設計書 [`img2webp-rust-design-spec.md`](img2webp-rust-design-spec.md)（確定版）の完了条件に対する、申告内容の照合結果。**push は行っていない**（本ファイルは未追跡のまま）。
+設計書 [`img2webp-rust-design-spec.md`](img2webp-rust-design-spec.md)（確定版）の完了条件に対する、申告内容の照合結果。この文書は `dev` にコミットしてある（該当ブランチの `doc/` を参照）。
 
 - 照合日: 2026-11-27
 - 対象: `dev` = `c964601`（`rust-v0.1.0` の対象）、`python-version-final` = `ee1805d`
@@ -97,7 +97,7 @@ Final state of the Python implementation before the Rust port
 
 ### 1.4 UNC テストが実際に走ったことの確認
 
-`unc_paths_are_supported_for_input_and_output` は管理共有に到達できないと**無言で return（成功扱い）**する構造。今回は Windows 側で共有が生きていることを確認した:
+`unc_paths_are_supported_for_input_and_output` は管理共有に到達できないと `SKIP ...` を標準エラーに出して return する（検証しなかったことが分かる形）。今回は Windows 側で共有が生きていることを確認した:
 
 ```
 $ powershell.exe -NoProfile -Command "Test-Path '\\localhost\C$'; ..."
@@ -418,8 +418,8 @@ exit /b %result%
 | コーパス | 変換本体（off の総時間） | Stealth 走査 | 本体比 | 総時間比 | 判定 |
 | --- | --- | --- | --- | --- | --- |
 | `cat1`（AI PNG 40 件・8bit・ペイロード無し） | 125.537 ms | 0.117 ms | **0.09%** | 0.09% | 基準内 |
-| `cat3`（16bit 256×256 10 件・ペイロード無し） | 52.629 ms | 10.089 ms | **19.0%** | 16.0% | **基準超過** |
-| `cat3big`（16bit 1024×1024 3 件・ペイロード無し） | 191.899 ms | 39.724 ms | **20.6%** | 17.1% | **基準超過** |
+| `cat3`（16bit 256×256 10 件・ペイロード無し） | 52.629 ms | 10.089 ms | **19.2%** | 16.1% | **基準超過** |
+| `cat3big`（16bit 1024×1024 3 件・ペイロード無し） | 191.899 ms | 39.724 ms | **20.7%** | 17.1% | **基準超過** |
 | `cat2`（Stealth あり 20 件・参考） | 45.002 ms | 3.327 ms | 7.2% | 6.7% | 参考（負ケースではない） |
 
 結論:
@@ -638,8 +638,8 @@ $ python3 doc/tools/check_spec_references.py    # all cross references resolve
 ## 12.1 追加変更の回帰確認
 
 ```
-$ cargo test                        # 55 unit + 21 behaviour + 39 e2e = 115 件、失敗 0
-$ cargo test --no-default-features  # 同じ 115 件、失敗 0
+$ cargo test                        # 65 unit + 23 behaviour + 39 e2e = 127 件、失敗 0
+$ cargo test --no-default-features  # 同じ 127 件、失敗 0
 $ python3 doc/tools/check_spec_references.py   # all cross references resolve
 $ .venv/bin/python rust/tests/compare_with_python.py
   35/37 または 36/37 fixtures equivalent (+2 または +1 expected differences, 6 rust-only cases excluded)  exit 0
