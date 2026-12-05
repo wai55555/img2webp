@@ -1,6 +1,6 @@
 # img2webp
 
-`inputs/` 以下の PNG・GIF を WebP に変換します。初期設定では JPEG・AVIF・WebP を再圧縮せずに `outputs/` へコピーします。JPEG は設定で WebP 変換に切り替えられます。フォルダ構造と元ファイルの日時を引き継ぎます。
+`inputs/` 以下の PNG・GIF を WebP に変換します。初期設定では JPEG・AVIF・WebP を再圧縮せずに `outputs/` へコピーします。JPEG は設定で WebP 変換に切り替えられます。初期設定で JPEG を含めないのは、既に非可逆圧縮された JPEG を WebP 化すると再劣化するためです。フォルダ構造と元ファイルの日時を引き継ぎます。
 
 ## 準備
 
@@ -41,7 +41,7 @@ python img2webp.py
 | `paths.output_dir` | 出力フォルダ |
 | `webp.quality` | WebP の品質、0～100 |
 | `animation.missing_duration_ms` | フレーム表示時間がない場合の補完値（ミリ秒） |
-| `copy.jpeg` | `true` なら `.jpg` と `.jpeg` を元の拡張子のままコピー。`false` なら WebP に変換 |
+| `copy.jpeg` | `true` なら `.jpg` と `.jpeg` を元の拡張子のままコピー。`false` なら WebP に変換（初期設定はコピー。JPEG→WebP の再圧縮による再劣化を避けるため） |
 | `copy.avif` | AVIF をコピー |
 | `copy.webp` | WebP をコピー |
 | `copy.other_files` | WebM などその他のファイルもコピー |
