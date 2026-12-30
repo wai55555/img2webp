@@ -1,13 +1,13 @@
 //! Stage profiler for the still-image pipeline (measurement only).
 //!
 //! Measures the stages of one still-image conversion separately so that the
-//! completion conditions of the design spec can be checked with numbers:
+//! completion conditions can be checked with numbers:
 //!
-//! - Stealth negative case (design spec §4.2: "the extra cost of the Stealth
+//! - Stealth negative case ("the extra cost of the Stealth
 //!   negative case must stay within 10% of the conversion body"). Run the same
 //!   files with `--stealth on` and `--stealth off`; on a corpus without a
 //!   payload the difference is exactly the scan cost.
-//! - H2 / H3 (design spec §4.1): share of decode, Stealth and verification in
+//! - H2 / H3: share of decode, Stealth and verification in
 //!   the per-file time.
 //! - H4: `budget::estimate` per file, to see whether long animations are
 //!   limited by the memory budget rather than by the encoders.

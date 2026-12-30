@@ -1,4 +1,4 @@
-//! Metadata preparation and post-save verification (design spec §3.5).
+//! Metadata preparation and post-save verification.
 
 use crate::config::Config;
 use crate::probe::{Format, Probe};
@@ -19,7 +19,7 @@ fn text_value(value: &[u8]) -> String {
     }
 }
 
-/// The generated-text rules of `source_text()` (design spec §3.5).
+/// The generated-text rules of `source_text()`.
 pub fn source_text(probe: &Probe) -> String {
     match probe.format {
         Format::Png => {
@@ -133,7 +133,7 @@ fn ifd_entries_differ(expected: &tiff::Ifd, actual: &tiff::Ifd) -> bool {
 }
 
 /// Verification after saving: UserComment/XPComment are mandatory, the other
-/// IFDs, thumbnail, ICC and XMP only warn (design spec §3.5, BUG-13).
+/// IFDs, thumbnail, ICC and XMP only warn (BUG-13).
 pub fn verify(
     metadata: &WebpMetadata,
     expected_exif: Option<&Exif>,

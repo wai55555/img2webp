@@ -2,14 +2,13 @@
 //!
 //! Pillow reduces 16-bit PNGs to 8-bit, so the low bytes of a 16-bit sample are
 //! only reachable with a dedicated decoder. This is a port of the Python
-//! implementation's `png_16bit_pixels()` with the same limits (design spec
-//! §1.7, §3.2 `png_raw.rs`).
+//! implementation's `png_16bit_pixels()` with the same limits.
 //!
 //! The 16-bit scan is the expensive half of Stealth extraction, so decoding can
 //! stop after a given number of rows (`png_16bit_rows`). The Stealth payload
 //! header lives at the start of the bit stream (column-major), so a file
 //! without a payload only needs the first few rows undecoded — this is what
-//! keeps the negative case cheap (design spec §4.2, `stealth_max_pixels`).
+//! keeps the negative case cheap (`stealth_max_pixels`).
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -59,7 +58,7 @@ pub fn png_16bit_pixels(path: &Path, header_only: bool, interrupt: &Interrupt) -
 ///
 /// Only the bytes the inflater asks for are read, so a negative Stealth scan
 /// (or one that stops after a few rows) never loads the whole compressed
-/// stream, even for a huge 16-bit PNG (design spec §3.2/§4.2).
+/// stream, even for a huge 16-bit PNG.
 struct IdatReader<'a, R: Read + Seek> {
     stream: &'a mut R,
     remaining: usize,

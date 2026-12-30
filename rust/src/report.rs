@@ -1,7 +1,7 @@
 //! Error mapping and progress reporting.
 //!
 //! The ERROR line uses the Python exception class names so that the message
-//! format stays compatible (design spec §3.4, §5).
+//! format stays compatible.
 
 use std::fmt;
 use std::io::Write;

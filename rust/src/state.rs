@@ -1,5 +1,5 @@
 //! SQLite state database: reuse records, migration-compatible schema and the
-//! run-state meta table (design spec §1.5, §3.7, §3.8).
+//! run-state meta table.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -185,7 +185,7 @@ pub fn settings_signature(job: &Job, config: &Config) -> String {
             entries.insert("quality", JsonValue::Int(config.quality));
             entries.insert("metadata", JsonValue::Bool(config.preserve_metadata));
             // Stealth scanning policy changes the generated text, so it is part
-            // of the identity (pipeline 4; see §4.2 `stealth`).
+            // of the identity (pipeline 4; `stealth`).
             entries.insert("stealth", JsonValue::Bool(config.stealth));
             entries.insert(
                 "stealth_max_pixels",

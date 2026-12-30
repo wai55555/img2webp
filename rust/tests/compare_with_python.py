@@ -10,7 +10,7 @@ Usage (from the repository root):
     .venv/bin/python rust/tests/compare_with_python.py [fixture ...]
 
 Without arguments a default fixture set is used. Exit code is 1 when any
-comparison is outside the acceptance criteria (design spec §3.1).
+comparison is outside the acceptance criteria.
 """
 
 from __future__ import annotations

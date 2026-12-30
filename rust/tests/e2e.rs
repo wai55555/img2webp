@@ -711,7 +711,7 @@ fn mismatched_extension_is_reported() {
 }
 
 /// The 16-bit Stealth scan is the expensive half, so a pixel limit can skip it
-/// (design spec §4.2 `stealth_max_pixels`). Defaults keep scanning enabled.
+/// (`stealth_max_pixels`). Defaults keep scanning enabled.
 #[test]
 fn stealth_scan_is_skipped_above_the_pixel_cap() {
     let project = Project::new("stealth-cap");
@@ -1049,7 +1049,7 @@ fn dev_and_release_build_paths_are_separated() {
 #[test]
 fn overwrite_disabled_reports_broken_symlink_destination() {
     // A dangling symbolic link is treated as "not existing" for the pre-check
-    // and replaced at the commit (design spec §3.8).
+    // and replaced at the commit.
     let project = Project::new("symlink");
     project.copy_fixture("sample.png");
     fs::create_dir_all(project.out_dir()).unwrap();
