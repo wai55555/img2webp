@@ -1,6 +1,6 @@
 //! Temporary files, atomic replacement, timestamps and startup cleanup.
 //!
-//! Design spec §3.8: temp files use umask permissions (BUG-04), the
+//! Temp files use umask permissions (BUG-04), the
 //! `overwrite_existing = false` commit is an atomic no-replace move (BUG-05),
 //! Windows creation times are preserved, and leftovers from an abnormal exit
 //! are removed on startup.
@@ -308,7 +308,7 @@ pub struct CleanupOptions<'a> {
     pub interrupt: &'a Interrupt,
 }
 
-/// Removes leftover temporary files (design spec §3.8).
+/// Removes leftover temporary files.
 pub fn cleanup_temporary_files(root: &Path, options: &CleanupOptions) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     if !root.exists() {
@@ -357,9 +357,9 @@ fn walk_cleanup(
         if !is_temp_name(&name) {
             continue;
         }
-        // Only regular files and symbolic links are cleanup targets
-        // (design spec §3.8): a FIFO, socket or device node that happens to
-        // have the temporary-file shape is left alone.
+        // Only regular files and symbolic links are cleanup targets: a FIFO,
+        // socket or device node that happens to have the temporary-file shape
+        // is left alone.
         let file_type = metadata.file_type();
         if !file_type.is_file() && !file_type.is_symlink() {
             continue;

@@ -1,9 +1,8 @@
 //! Cooperative interruption.
 //!
 //! A console control handler / signal sets a flag; workers and the dispatcher
-//! poll it at job boundaries, frame boundaries and 1 MiB decompression units
-//! (design spec §3.6, decision D-SIG). The second request skips the final
-//! commit.
+//! poll it at job boundaries, frame boundaries and 1 MiB decompression units.
+//! The second request skips the final commit.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;

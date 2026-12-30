@@ -2,7 +2,7 @@
 //!
 //! The Python version keeps Exif through `piexif`'s dict conversion. This port
 //! keeps every IFD entry's raw value bytes so unknown tags survive a
-//! read/write round trip (design spec §3.5, decision D-EXIF). Only the tags the
+//! read/write round trip. Only the tags the
 //! pipeline itself edits (Orientation, UserComment, XPComment) are interpreted.
 
 pub const TAG_ORIENTATION: u16 = 0x0112;

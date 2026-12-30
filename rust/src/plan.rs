@@ -1,7 +1,7 @@
 //! Input scan, classification and collision naming (`plan_jobs`).
 //!
-//! The naming rules must stay byte-compatible with the Python implementation
-//! (design spec §1.4): copies win the plain name, converted targets fall back to
+//! The naming rules must stay byte-compatible with the Python implementation:
+//! copies win the plain name, converted targets fall back to
 //! `<stem><original extension>.webp`, then numeric suffixes are appended to the
 //! stem (`sample.png-2.webp`).
 

@@ -2,7 +2,7 @@
 //!
 //! `image`'s GIF decoder returns disposal-composited frames and its APNG
 //! decoder returns animation frames with the separate default image excluded,
-//! which matches Pillow's frame model (design spec §3.4, Phase 0 findings).
+//! which matches Pillow's frame model.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -64,7 +64,7 @@ pub fn decode_frames(
 
 /// Guards the provisional memory estimate: a frame is rejected before it is
 /// kept when the accumulated retained pixels exceed what the header promised
-/// (design spec §3.4 "保険" check).
+/// (safety check).
 ///
 /// The comparison is against the estimate's own premise (declared frame count ×
 /// frame size), not against the granted amount including the safety factor:

@@ -1,10 +1,10 @@
 //! Embeds the versions of the dependencies that influence the output.
 //!
-//! Versions are read from `Cargo.lock` so the identity never goes stale
-//! (design spec §3.7, decision D-LOCK). `cargo metadata --offline` cannot be
-//! used for this because a lock file contains foreign-platform packages that
-//! are not present in a local crate cache; reading the lock directly is
-//! deterministic and needs no network. When the lock is missing, a
+//! Versions are read from `Cargo.lock` so the identity never goes stale.
+//! `cargo metadata --offline` cannot be used for this because a lock file
+//! contains foreign-platform packages that are not present in a local crate
+//! cache; reading the lock directly is deterministic and needs no network. When
+//! the lock is missing, a
 //! `cargo metadata` probe is attempted, and if that also fails an explicit
 //! fallback marker is embedded so a normal build and a fallback build never
 //! share a signature.

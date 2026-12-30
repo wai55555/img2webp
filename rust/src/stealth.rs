@@ -1,7 +1,7 @@
 //! Stealth PNG Info extraction (column-major LSB steganography).
 //!
 //! Port of the Python `stealth_text()` including the asymmetric failure
-//! semantics between the 8-bit and 16-bit paths (design spec §1.7).
+//! semantics between the 8-bit and 16-bit paths.
 
 use std::io::Read;
 use std::path::Path;
@@ -263,8 +263,8 @@ fn stealth_text_16(path: &Path, probe: &Probe, interrupt: &Interrupt) -> String 
         }
         // Stage 1: only the rows that hold the 19-byte payload header are
         // decoded. A file without a payload (or with a broken length field)
-        // stops here, so the whole IDAT is not inflated (negative case, design
-        // spec §4.2 `stealth_max_pixels`).
+        // stops here, so the whole IDAT is not inflated (negative case,
+        // `stealth_max_pixels`).
         let signature_rows = HEADER_BITS.div_ceil(slots).clamp(1, height);
         let Some(prefix) = png_raw::png_16bit_rows(path, signature_rows, interrupt) else {
             return String::new();

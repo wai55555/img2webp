@@ -1,8 +1,7 @@
 //! Orientation application and colour normalization (ICC handling).
 //!
 //! Mirrors the Python `orient()` / `normalize_color()` semantics, including the
-//! distinct failure messages for mismatched colour spaces (design spec §1.6,
-//! §3.5, decision D-CMS).
+//! distinct failure messages for mismatched colour spaces.
 
 use image::{GrayImage, RgbImage, RgbaImage};
 

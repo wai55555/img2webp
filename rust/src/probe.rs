@@ -2,9 +2,8 @@
 //!
 //! Only chunk/segment headers and the small metadata blocks are read; pixel
 //! data is skipped with seeks (PNG/JPEG) or sub-block reads (GIF). The result
-//! carries everything the dispatcher needs before the budget is granted
-//! (design spec §3.4) and the source metadata used by the conversion
-//! (design spec §3.5).
+//! carries everything the dispatcher needs before the budget is granted and
+//! the source metadata used by the conversion.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -81,7 +80,7 @@ impl Probe {
         }
     }
 
-    /// The values compared between stage 1 and stage 2 (design spec §3.8).
+    /// The values compared between stage 1 and stage 2.
     pub fn signature_matches(&self, other: &Probe) -> bool {
         self.format == other.format
             && self.width == other.width

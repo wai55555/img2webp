@@ -1,5 +1,5 @@
 //! Dispatcher: planning, reuse/adopt decisions, two-stage execution, budget
-//! grants, records and exit codes (design spec §3.4, §3.6, §3.8).
+//! grants, records and exit codes.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -33,7 +33,7 @@ const CLEANUP_AGE_MULTIPLIER: u32 = 10;
 const DEFAULT_STAGNATION_TIMEOUT_SECS: u64 = 600;
 const RECONCILE_GRACE_SECS: u64 = 2;
 
-/// Fault injection for the dispatcher tests (design spec §6 Phase 5). The
+/// Fault injection for the dispatcher tests. The
 /// production binary never sets this.
 #[derive(Clone, Default)]
 pub struct Faults {
@@ -255,7 +255,7 @@ enum Message {
     Fatal(String),
 }
 
-/// How a worker panic must be handled (design spec §3.6): a panic while a
+/// How a worker panic must be handled: a panic while a
 /// libwebp FFI call is in progress terminates the process, everything else is a
 /// job failure.
 #[derive(Debug)]
@@ -310,8 +310,8 @@ fn clear_waiting(waiting: &mut VecDeque<Waiting>, outstanding: &mut usize) {
 /// Waits for the remaining completion notifications with a deadline.
 ///
 /// Returns true when every worker finished. On a stuck worker the threads are
-/// abandoned instead of joined, so the process still exits (design spec §3.4:
-/// the cut-off is the defence line against a stuck decoder or FFI call).
+/// abandoned instead of joined, so the process still exits (the cut-off is the
+/// defence line against a stuck decoder or FFI call).
 fn drain_workers(
     receiver: &std::sync::mpsc::Receiver<Message>,
     mut outstanding: usize,
@@ -335,7 +335,7 @@ pub fn run(options: Options) -> i32 {
         Ok(code) => code,
         Err(_) => {
             // A dispatcher panic loses the ledger; do not continue and do not
-            // commit (design spec §3.6, intentional change 14).
+            // commit.
             let mut reporter = Reporter::new();
             reporter.err("内部エラー: ディスパッチャが異常終了しました");
             2
@@ -426,7 +426,7 @@ fn is_tracked_unchanged(db: &StateDb, job: &Job, config: &Config) -> bool {
         return false;
     };
     // A time that cannot be read must not be recorded as the epoch and match
-    // later: such a job is converted again (design spec §3.8).
+    // later: such a job is converted again.
     if fs_util::mtime_ns(&source_metadata).is_none()
         || fs_util::ctime_ns(&source_metadata).is_none()
         || fs_util::mtime_ns(&output_metadata).is_none()
@@ -705,7 +705,7 @@ fn run_inner(options: Options) -> i32 {
     loop {
         if options.interrupt.is_second() {
             // The second interrupt skips the final commit and must not wait for
-            // the workers either (design spec §3.6, intentional change 10).
+            // the workers either.
             reporter.err("中断しました。記録済みのファイルは次回再利用されます。");
             pool.abandon();
             return 130;
@@ -797,7 +797,7 @@ fn run_inner(options: Options) -> i32 {
                         // Copy jobs do not consume budget, but they take a
                         // zero-cost grant so that a lost completion
                         // notification is reclaimed by the same reconcile pass
-                        // as conversion jobs (design spec §3.4).
+                        // as conversion jobs.
                         let generation = match budget.grant(0) {
                             Grant::Granted(generation) => generation,
                             // A zero-byte estimate can never wait or be too
@@ -1091,8 +1091,7 @@ fn run_inner(options: Options) -> i32 {
                         Err(error) => {
                             // A failure that arrives after the interrupt is the
                             // interrupted job itself, not a job failure
-                            // (design spec §3.6: interrupted jobs are left for
-                            // the next run).
+                            // (interrupted jobs are left for the next run).
                             if !interrupted {
                                 counts.failed += 1;
                                 reporter.error(&job.relative_source_display(), &error);
@@ -1194,7 +1193,7 @@ fn run_inner(options: Options) -> i32 {
         }
 
         // The cut-off watches all progress, not only the budget queue: with an
-        // empty queue a stuck worker used to wait forever (design spec §3.4).
+        // empty queue a stuck worker used to wait forever.
         if outstanding > 0 && last_progress.elapsed() > stagnation_timeout {
             if waiting.is_empty() {
                 reporter.err(&format!(
@@ -1234,7 +1233,7 @@ fn run_inner(options: Options) -> i32 {
 
     if interrupted {
         // Record completions that already arrived; leave the rest for the next
-        // run (design spec §3.4 interrupt semantics).
+        // run (interrupt semantics).
         let drain_deadline = Instant::now() + stagnation_timeout;
         while outstanding > 0 {
             if options.interrupt.is_second() || Instant::now() >= drain_deadline {
