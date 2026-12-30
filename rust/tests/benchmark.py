@@ -8,8 +8,7 @@ bytes. Run with a Windows Python so both implementations use the same OS:
         rust\\tests\\benchmark.py
 
 The results are written to `.bench/results.json` (`--sweep` writes
-`.bench/sweep.json`); they are copied into `doc/img2webp-rust-phase0.md` by
-hand.
+`.bench/sweep.json`); copy them into your measurement notes by hand.
 
 This script only measures and records. Comparing the numbers with the §4.2
 acceptance criteria (still-image batches at least 2x faster, no category more

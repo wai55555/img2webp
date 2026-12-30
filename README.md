@@ -100,7 +100,7 @@ cargo build --release --no-default-features --locked
 | `preserve.stealth` | Stealth PNG Info を読み取る（既定 `true`。`false` で無効） |
 | `preserve.stealth_max_pixels` | これを超える画素数の 16bit PNG は Stealth 走査を省略（既定 `16777216`、`0` で無制限） |
 
-Python 版との違いは [`doc/img2webp-rust-implementation.md`](doc/img2webp-rust-implementation.md) §4〜5 にまとめています。主なものは次のとおりです。
+Python 版との違いは次のとおりです。
 
 - 出力ファイルの権限が通常の作成権限（umask 準拠）になる。
 - 変換対象は移行時に一度だけ作り直される（コピーは状態 DB の記録を再利用）。
@@ -110,7 +110,7 @@ Python 版との違いは [`doc/img2webp-rust-implementation.md`](doc/img2webp-r
 - 標準出力・標準エラーは UTF-8。
 - チャンク CRC が壊れた PNG は、Python 版（Pillow）と同じく CRC を計算し直して変換し、`WARN` を出します。
 
-移行とロールバックの手順は [`doc/img2webp-rust-migration.md`](doc/img2webp-rust-migration.md)、設計と検証の記録は [`doc/img2webp-rust-design-spec.md`](doc/img2webp-rust-design-spec.md)・[`doc/img2webp-rust-phase0.md`](doc/img2webp-rust-phase0.md) を参照してください。
+移行とロールバックの手順は [`doc/img2webp-rust-migration.md`](doc/img2webp-rust-migration.md) を参照してください。
 
 ## ライセンス
 
