@@ -83,7 +83,7 @@ pub fn run_job(
         };
         Ok(warnings)
     })();
-    // The handle is closed before the timestamps are set (design spec §3.8).
+    // The handle is closed before the timestamps are set.
     drop(temporary_file);
 
     let warnings = match result {
@@ -102,7 +102,7 @@ pub fn run_job(
                 .map_err(|err| JobError::from_io(&err, &temporary))?;
         }
         // Detect a source modification between the start of this stage and the
-        // end of the work (design spec §3.8).
+        // end of the work.
         let (end_stat, _) = stat_file(&job.source)?;
         if (start_stat.size, start_stat.mtime_ns, start_stat.ctime_ns)
             != (end_stat.size, end_stat.mtime_ns, end_stat.ctime_ns)

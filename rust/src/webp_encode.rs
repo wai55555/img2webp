@@ -2,11 +2,10 @@
 //!
 //! Encoding goes through `libwebp-sys` 0.14, which vendors libwebp 1.6.0 — the
 //! same version Pillow 13 bundles — so pixel output matches the Python version
-//! for the same settings (design spec §3.3, decision D-ENC).
+//! for the same settings.
 //!
 //! Metadata cannot be muxed through libwebp's simple API, so the RIFF container
-//! is rewritten here, including the VP8X feature flags (design spec §3.5,
-//! decision D-MUX).
+//! is rewritten here, including the VP8X feature flags.
 
 use std::cell::Cell;
 
@@ -16,8 +15,8 @@ use crate::color::Pixels;
 
 thread_local! {
     /// Set while a libwebp FFI call is in progress on this thread. A panic
-    /// observed while this is true cannot be recovered safely (design spec
-    /// §3.6). Thread local: jobs run on separate threads and a panic in one
+    /// observed while this is true cannot be recovered safely. Thread local:
+    /// jobs run on separate threads and a panic in one
     /// job must not be classified by another job's FFI call.
     static FFI_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
@@ -40,7 +39,7 @@ fn set_ffi_active(value: bool) {
 /// Marks the enclosing scope as "inside a libwebp call" and clears the flag on
 /// drop, including while the thread unwinds. Without the guard a panic in the
 /// scope would leave the flag set and a later pure-Rust panic would be
-/// classified as a fatal FFI panic (design spec §3.6).
+/// classified as a fatal FFI panic.
 struct FfiCall;
 
 impl FfiCall {
@@ -271,7 +270,7 @@ pub fn encode_animation(
     if ok == 0 {
         return Err("WebP アニメーション設定の初期化に失敗しました".to_string());
     }
-    // Values Pillow passes to `WebPAnimEncoder` (design spec §3.3).
+    // Values Pillow passes to `WebPAnimEncoder`.
     options.anim_params.bgcolor = ((bgcolor[3] as u32) << 24)
         | ((bgcolor[0] as u32) << 16)
         | ((bgcolor[1] as u32) << 8)
@@ -639,8 +638,8 @@ mod tests {
         assert_eq!(animation_frames, 2);
     }
 
-    /// Panic-safety of the FFI scope (design spec §6 Phase 0, D-ENC item
-    /// "FFI パニック時の Drop 挙動"): a `WebPPicture` that is alive when the
+    /// Panic-safety of the FFI scope (the "Drop behaviour during an FFI
+    /// panic" check): a `WebPPicture` that is alive when the
     /// thread unwinds must be released exactly once, and the heap must stay
     /// usable afterwards. The window between `set_ffi_active(true)` and
     /// `set_ffi_active(false)` contains nothing but the libwebp call, so a

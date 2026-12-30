@@ -1,4 +1,4 @@
-"""Job-parallelism measurement (design spec §4.1 H1/H5, §4.3).
+"""Job-parallelism measurement (H1/H5 scaling).
 
 Runs the release binary on one corpus with different `parallel_jobs` values and
 reports the median wall time, so that the scaling hypotheses can be judged. The

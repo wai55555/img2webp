@@ -4,8 +4,8 @@ Run with the project virtualenv from the repository root:
 
     .venv/bin/python rust/tests/fixtures/generate_fixtures.py
 
-The fixtures double as the Phase 0 corpus for behaviour comparisons against the
-Python implementation (design spec §4.2 / §6 Phase 0).
+The fixtures double as the baseline corpus for behaviour comparisons against the
+Python implementation.
 """
 
 from __future__ import annotations
@@ -487,7 +487,7 @@ def write_misc() -> None:
 
 
 def write_crc_mismatch() -> None:
-    """A PNG whose IDAT CRC is wrong (design spec §3.4: PNG の CRC 不一致).
+    """A PNG whose IDAT CRC is wrong (PNG の CRC 不一致).
 
     The pixel data itself is valid. Pillow's reader does not verify chunk CRCs
     and converts the file; the Rust side recomputes the CRC, converts it and

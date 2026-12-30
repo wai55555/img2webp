@@ -1,4 +1,4 @@
-//! Memory budget manager (design spec §3.4).
+//! Memory budget manager.
 //!
 //! The dispatcher is the single owner of the ledger: it grants an estimate
 //! before a decode starts and releases it when the completion notification

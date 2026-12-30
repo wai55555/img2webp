@@ -1,4 +1,4 @@
-"""Baseline / comparison measurement (design spec §4.2, §4.3).
+"""Baseline / comparison measurement.
 
 Builds a corpus, then runs the Python implementation and the Rust release
 binary on the same machine and records wall time, peak working set and output
@@ -8,10 +8,9 @@ bytes. Run with a Windows Python so both implementations use the same OS:
         rust\\tests\\benchmark.py
 
 The results are written to `.bench/results.json` (`--sweep` writes
-`.bench/sweep.json`); they are copied into `doc/img2webp-rust-phase0.md` by
-hand.
+`.bench/sweep.json`); copy them into your measurement notes by hand.
 
-This script only measures and records. Comparing the numbers with the §4.2
+This script only measures and records. Comparing the numbers with the
 acceptance criteria (still-image batches at least 2x faster, no category more
 than 5% slower for a single file, Stealth negative case within 10%) is a manual
 step: the script does not fail when a criterion is missed.

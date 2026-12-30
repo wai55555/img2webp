@@ -3,7 +3,7 @@
 //! The Python version uses `configparser`; the accepted syntax (comment lines,
 //! continuation lines, `=`/`:` separators, section headers with trailing text,
 //! no interpolation, no inline comments) is reproduced here together with the
-//! validation order and messages (design spec §1.3, §3.2).
+//! validation order and messages.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -44,12 +44,12 @@ pub struct Config {
     pub db_commit_every: i64,
     pub preserve_metadata: bool,
     pub preserve_timestamps: bool,
-    // New, optional keys (design spec §7 item 1 and 2).
+    // New, optional keys.
     pub lossless: bool,
     pub method: Option<i64>,
     pub exact: bool,
     pub parallel_jobs: Option<i64>,
-    // Stealth scanning policy (optional keys, see §4.2).
+    // Stealth scanning policy (optional keys).
     pub stealth: bool,
     pub stealth_max_pixels: i64,
 }
@@ -220,7 +220,7 @@ fn parse(text: &str) -> Result<Ini, ConfigError> {
 
 /// Parses an integer the way the Rust port accepts it: optional sign, decimal
 /// ASCII digits, surrounding whitespace. Underscores and non-ASCII digits are
-/// rejected on purpose (design spec §5, intentional change 12).
+/// rejected on purpose.
 fn parse_int(text: &str) -> Option<i128> {
     let trimmed = text.trim();
     if trimmed.is_empty() {

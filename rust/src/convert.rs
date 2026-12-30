@@ -192,8 +192,7 @@ pub fn decode_still(
                 Err(error) => {
                     // Pillow does not verify chunk CRCs, so a file with a bad
                     // CRC still converts there. Recompute the CRCs, decode the
-                    // repaired bytes and say so (intentional compatibility,
-                    // design spec §5).
+                    // repaired bytes and say so (intentional compatibility).
                     match repair_png_crcs(path) {
                         Some((bytes, damaged)) => {
                             warnings.push(format!(
@@ -273,8 +272,7 @@ pub fn decode_still(
     }
 }
 
-/// Pillow's effective animation background colour (design spec §3.3 bgcolor
-/// note, Phase 0 measurement).
+/// Pillow's effective animation background colour (measured against Pillow).
 ///
 /// The Python pipeline passes RGB/RGBA frames to Pillow, whose palette is gone
 /// by then, so the background index collapses to a grey value with alpha 255.
@@ -564,7 +562,7 @@ pub fn convert(
 
 /// Applies the Stealth scanning policy for the expensive 16-bit path: above
 /// `stealth_max_pixels` the scan is skipped and a warning is reported
-/// (design spec §4.2; `0` disables the limit).
+/// (`0` disables the limit).
 fn skip_stealth_scan(probe: &Probe, config: &Config, warnings: &mut Vec<String>) -> bool {
     if config.stealth_max_pixels <= 0 {
         return false;
