@@ -4,7 +4,6 @@
 
 - Python 版の最終状態: タグ `python-version-final`（Rust 版フォルダ追加の直前のコミット）
 - Rust 版のリリース: タグ `rust-v0.1.0`
-- 実装の詳細: [`img2webp-rust-implementation.md`](img2webp-rust-implementation.md)
 
 ## 1. 前提
 
